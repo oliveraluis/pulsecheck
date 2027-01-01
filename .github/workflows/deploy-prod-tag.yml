@@ -1,0 +1,103 @@
+name: Deploy Production (Semantic Tags v*.*.*)
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing semantic tag to deploy or rollback (e.g. v1.0.0)'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate Production Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+    steps:
+      - name: Checkout immutable tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve tag metadata
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG_NAME="${INPUT_TAG:-$REF_NAME}"
+          TAG_SHA="$(git rev-parse HEAD)"
+          echo "release_tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TAG_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Validating immutable release ${TAG_NAME} (${TAG_SHA})"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Build Production bundle (zero mocks)
+        env:
+          VITE_APP_ENV: production
+          VITE_SUBDOMAIN_SUFFIX: ""
+          VITE_ENABLE_MOCKS: "false"
+        run: npm run build
+
+  deploy-production:
+    name: Release Immutable Tag to Render Production
+    needs: validate
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.PROD_BASE_URL || 'https://pulsecheck.pe' }}
+    steps:
+      - name: Trigger Render Production Deploy for exact Tag SHA
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_PROD_SERVICE_ID: ${{ secrets.RENDER_PROD_SERVICE_ID }}
+          RENDER_PROD_DEPLOY_HOOK_URL: ${{ secrets.RENDER_PROD_DEPLOY_HOOK_URL }}
+          TARGET_SHA: ${{ needs.validate.outputs.target_sha }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          echo "Promoting immutable tag ${RELEASE_TAG} (${TARGET_SHA}) to Render Production..."
+
+          if [ -n "$RENDER_API_KEY" ] && [ -n "$RENDER_PROD_SERVICE_ID" ]; then
+            curl --fail-with-body -sS -X POST \
+              "https://api.render.com/v1/services/${RENDER_PROD_SERVICE_ID}/deploys" \
+              -H "Authorization: Bearer ${RENDER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "{\"commitId\":\"${TARGET_SHA}\"}"
+          elif [ -n "$RENDER_PROD_DEPLOY_HOOK_URL" ]; then
+            curl --fail-with-body -sS -X POST "${RENDER_PROD_DEPLOY_HOOK_URL}&ref=${TARGET_SHA}"
+          else
+            echo "ERROR: Configure RENDER_API_KEY + RENDER_PROD_SERVICE_ID (or RENDER_PROD_DEPLOY_HOOK_URL) in GitHub Secrets."
+            exit 1
+          fi
+
+      - name: Verify Production health endpoint
+        if: vars.PROD_BASE_URL != ''
+        env:
+          PROD_BASE_URL: ${{ vars.PROD_BASE_URL }}
+        run: |
+          echo "Waiting for Render Production rollout..."
+          sleep 25
+          curl --fail -sS "${PROD_BASE_URL%/}/api/health"

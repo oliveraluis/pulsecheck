@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Loader2, Send, Sparkles, X } from 'lucide-react';
 import { APP_CONFIG } from '../config/appConfig';
-import { parseJustificationWithAI } from '../lib/aiClient';
+import { parseJustificationWithAI, parseVoiceWithAI } from '../lib/aiClient';
 import {
   JUSTIFICATION_CATEGORIES,
   type AiEngineSource,
@@ -9,6 +9,7 @@ import {
   type JustificationCategory,
   type ParsedJustificationData,
 } from '../types';
+import { VoiceCaptureBar } from './VoiceCaptureBar';
 
 interface JustificationModalProps {
   open: boolean;
@@ -70,6 +71,36 @@ export const JustificationModal: React.FC<JustificationModalProps> = ({
     }
   };
 
+  const handleVoiceCaptured = async (payload: {
+    audioBase64: string;
+    mimeType: string;
+    liveTranscript?: string;
+  }) => {
+    setError('');
+    setAnalyzing(true);
+    try {
+      const result = await parseVoiceWithAI({
+        kind: 'justification',
+        audioBase64: payload.audioBase64,
+        mimeType: payload.mimeType,
+        transcriptText: payload.liveTranscript,
+      });
+      if (result.transcript) {
+        setRawText(result.transcript);
+      }
+      setPreview(result.data);
+      setAiSource(result.source);
+      setEngineNote(result.note || '');
+      if (!selectedAttendanceId && attendanceRecords.length > 0) {
+        setSelectedAttendanceId(attendanceRecords[0].id);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo procesar el audio.');
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!preview) return;
@@ -111,7 +142,7 @@ export const JustificationModal: React.FC<JustificationModalProps> = ({
               Justificar / Ajustar con IA
             </h2>
             <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
-              Describe lo ocurrido en lenguaje natural y revisa los campos extraídos.
+              Dicta por voz o escribe lo ocurrido en lenguaje natural y revisa los campos.
             </p>
           </div>
           <button
@@ -125,6 +156,13 @@ export const JustificationModal: React.FC<JustificationModalProps> = ({
         </div>
 
         <div className="p-6 space-y-5">
+          <VoiceCaptureBar
+            label="Dictar justificación por voz"
+            hint='Ej: "Ayer salí a las 7:30 pm por pase a producción con el cliente"'
+            busy={analyzing}
+            onAudioCaptured={handleVoiceCaptured}
+          />
+
           <div>
             <label
               htmlFor="ai-raw-text"

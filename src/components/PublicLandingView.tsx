@@ -7,7 +7,7 @@ import {
   Moon,
   Sun,
 } from 'lucide-react';
-import { APP_CONFIG, slugifyKey } from '../config/appConfig';
+import { APP_CONFIG } from '../config/appConfig';
 import {
   DEFAULT_USD_TO_PEN,
   SAAS_PLANS,
@@ -22,7 +22,12 @@ import {
   planEffectiveMonthlyUsd,
   planPriceUsd,
 } from '../lib/saasPlans';
-import { tenantSubdomainUrl } from '../lib/tenantSeed';
+import {
+  isPlatformPreviewHostname,
+  sanitizeSubdomainSlug,
+  tenantEntryDisplayUrl,
+  tenantSubdomainUrl,
+} from '../lib/tenantSeed';
 import type { BillingCycle, ConsultoraTenant, SaasPlan, TenantLead } from '../types';
 
 export interface NewLeadInput {
@@ -48,6 +53,45 @@ interface PublicLandingViewProps {
   onSubmitLead: (input: NewLeadInput) => TenantLead;
 }
 
+const CONSULTANT_SCALE: readonly number[] = [
+  5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  17, 18, 20, 21, 23, 24, 26, 27, 29, 30,
+  35, 40, 45, 50, 60, 70, 80, 85, 95, 100,
+  115, 130, 145, 160, 175, 190, 205, 220, 235, 250,
+  285, 320, 355, 390, 425, 460, 495, 530, 565, 600,
+];
+
+const CONSULTANT_TICKS: readonly { value: number; label: string; posClass: string }[] = [
+  { value: 5, label: '5', posClass: 'left-0' },
+  { value: 15, label: '15', posClass: 'left-[calc(20%+4.8px)] -translate-x-1/2' },
+  { value: 30, label: '30', posClass: 'left-[calc(40%+1.6px)] -translate-x-1/2' },
+  { value: 100, label: '100', posClass: 'left-[calc(60%-1.6px)] -translate-x-1/2' },
+  { value: 250, label: '250', posClass: 'left-[calc(80%-4.8px)] -translate-x-1/2' },
+  { value: 600, label: '600', posClass: 'right-0' },
+];
+
+const CLIENT_SLIDER_MIN = 1;
+const CLIENT_SLIDER_MAX = 20;
+const CLIENT_TICKS: readonly { value: number; label: string; posClass: string }[] = [
+  { value: 1, label: '1', posClass: 'left-0' },
+  { value: 3, label: '3', posClass: 'left-[calc(10.53%+6.3px)] -translate-x-1/2' },
+  { value: 10, label: '10', posClass: 'left-[calc(47.37%+0.4px)] -translate-x-1/2' },
+  { value: 20, label: '20+ (Ilim.)', posClass: 'right-0' },
+];
+
+function findNearestConsultantIndex(value: number): number {
+  let bestIdx = 0;
+  let bestDiff = Math.abs(CONSULTANT_SCALE[0] - value);
+  for (let i = 1; i < CONSULTANT_SCALE.length; i++) {
+    const diff = Math.abs(CONSULTANT_SCALE[i] - value);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
 function recommendPlanForUsage(consultants: number, clients: number): SaasPlan {
   if (consultants <= 15 && clients <= 1) return 'freemium';
   if (consultants <= 30 && clients <= 3) return 'starter';
@@ -70,9 +114,28 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
 
   // Interactive simulator state for prospective consultoras
   const [simConsultants, setSimConsultants] = useState<number>(45);
+  const [consultantsDraft, setConsultantsDraft] = useState<string>('45');
   const [simClients, setSimClients] = useState<number>(4);
+  const [clientsDraft, setClientsDraft] = useState<string>('4');
   const [simCycle, setSimCycle] = useState<BillingCycle>('mensual');
   const [simRate, setSimRate] = useState<number>(rate);
+
+  const consultantSliderIndex = useMemo(
+    () => findNearestConsultantIndex(simConsultants),
+    [simConsultants]
+  );
+
+  const updateConsultants = (next: number) => {
+    const clamped = Math.max(1, Math.min(1000, Math.round(next)));
+    setSimConsultants(clamped);
+    setConsultantsDraft(String(clamped));
+  };
+
+  const updateClients = (next: number) => {
+    const clamped = Math.max(1, Math.min(100, Math.round(next)));
+    setSimClients(clamped);
+    setClientsDraft(String(clamped));
+  };
 
   const recommendedPlan = useMemo(
     () => recommendPlanForUsage(simConsultants, simClients),
@@ -95,6 +158,11 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
     recommendedPlan === 'corporativo' ? simConsultants : undefined
   );
 
+  // Hero portal finder state (Marcha Blanca / Production clean entry)
+  const [heroMode, setHeroMode] = useState<'production' | 'qa'>('production');
+  const [workspaceSlugInput, setWorkspaceSlugInput] = useState('');
+  const [workspaceError, setWorkspaceError] = useState('');
+
   // Lead form state
   const [companyName, setCompanyName] = useState('');
   const [slugInput, setSlugInput] = useState(initialRequestedSlug || '');
@@ -106,8 +174,38 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
   const [formError, setFormError] = useState('');
   const [submittedLead, setSubmittedLead] = useState<TenantLead | null>(null);
 
+  const effectiveHeroMode = APP_CONFIG.isProduction ? 'production' : heroMode;
+  const cleanWorkspaceSlug = useMemo(
+    () => sanitizeSubdomainSlug(workspaceSlugInput),
+    [workspaceSlugInput]
+  );
+
+  const handleWorkspaceLookup = (e: React.FormEvent) => {
+    e.preventDefault();
+    setWorkspaceError('');
+    if (!cleanWorkspaceSlug) {
+      setWorkspaceError('Ingresa el identificador de tu consultora (ej: tuempresa).');
+      return;
+    }
+    const match = tenants.find((t) => t.slug === cleanWorkspaceSlug);
+    if (match) {
+      const targetHost = tenantSubdomainUrl(match.slug);
+      if (
+        typeof window !== 'undefined' &&
+        !isPlatformPreviewHostname(window.location.hostname) &&
+        window.location.hostname.toLowerCase() !== targetHost
+      ) {
+        window.location.assign(`https://${targetHost}`);
+        return;
+      }
+      onOpenLogin(match.id);
+      return;
+    }
+    onSimulateUnknownSubdomain(cleanWorkspaceSlug);
+  };
+
   const cleanLeadSlug = useMemo(
-    () => slugifyKey(slugInput || companyName).replace(/_/g, '-').slice(0, 28),
+    () => sanitizeSubdomainSlug(slugInput || companyName),
     [slugInput, companyName]
   );
 
@@ -273,55 +371,158 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
               </div>
             </div>
 
-            {/* Right Column: Live Subdomain Directory Preview */}
+            {/* Right Column: Marcha Blanca Workspace Finder (Prod) / QA Switcher (DEV & QA only) */}
             <div className="lg:col-span-5 rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 flex flex-col justify-between gap-6">
-              <div className="space-y-4">
-                <div>
-                  <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                    Acceso directo por subdominio
-                  </h2>
-                  <p className="mt-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-                    Un solo servidor atiende a todas las consultoras. Selecciona una consultora activa o prueba qué ocurre con un subdominio inexistente.
-                  </p>
-                </div>
-
-                <div className="divide-y divide-[#DFE1E6] dark:divide-[#38414A]">
-                  {tenants.slice(0, 4).map((t) => (
+              {!APP_CONFIG.isProduction && (
+                <div className="flex items-center justify-between gap-3 pb-4 border-b border-[#DFE1E6] dark:border-[#38414A]">
+                  <span className="text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
+                    Entorno {APP_CONFIG.envLabel}
+                  </span>
+                  <div className="inline-flex items-center gap-1 rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125] p-1 border border-[#DFE1E6] dark:border-[#38414A]">
                     <button
-                      key={t.id}
                       type="button"
-                      onClick={() => onOpenLogin(t.id)}
-                      className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-[#F4F5F7]/70 dark:hover:bg-[#2C333A]/60 px-2 -mx-2 rounded-md transition"
+                      onClick={() => setHeroMode('production')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition whitespace-nowrap shrink-0 ${
+                        effectiveHeroMode === 'production'
+                          ? 'bg-[#FFFFFF] dark:bg-[#22272B] text-[#0052CC] dark:text-[#579DFF]'
+                          : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]'
+                      }`}
                     >
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF] truncate">
-                          {t.name}
-                        </div>
-                        <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#0052CC] dark:text-[#579DFF] truncate">
-                          <Globe className="h-3 w-3 shrink-0" />
-                          <span>{tenantSubdomainUrl(t.slug)}</span>
-                        </div>
-                      </div>
-                      <span className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] whitespace-nowrap shrink-0">
-                        Entrar
-                      </span>
+                      Vista Marcha Blanca
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => setHeroMode('qa')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition whitespace-nowrap shrink-0 ${
+                        effectiveHeroMode === 'qa'
+                          ? 'bg-[#FFFFFF] dark:bg-[#22272B] text-[#0052CC] dark:text-[#579DFF]'
+                          : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]'
+                      }`}
+                    >
+                      Accesos {APP_CONFIG.envLabel}
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
 
-              <div className="pt-4 border-t border-[#DFE1E6] dark:border-[#38414A] flex items-center justify-between gap-3 text-xs">
-                <span className="text-[#5E6C84] dark:text-[#8C9BAB]">
-                  ¿Qué pasa si no existe?
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onSimulateUnknownSubdomain('noexiste')}
-                  className="font-mono text-[11px] text-[#0052CC] dark:text-[#579DFF] hover:underline whitespace-nowrap shrink-0"
-                >
-                  Probar noexiste.{APP_CONFIG.saasBaseDomain}
-                </button>
-              </div>
+              {effectiveHeroMode === 'production' ? (
+                <>
+                  <form onSubmit={handleWorkspaceLookup} className="space-y-4">
+                    <div>
+                      <h2 className="text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                        Ingresa a tu espacio corporativo
+                      </h2>
+                      <p className="mt-1 text-xs leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB]">
+                        Escribe el subdominio asignado a tu consultora para entrar directamente a tu portal aislado con sus clientes y políticas.
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="workspace-slug-input"
+                        className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
+                      >
+                        Subdominio de tu consultora
+                      </label>
+                      <div className="flex items-stretch rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] focus-within:border-[#0052CC] dark:focus-within:border-[#579DFF] overflow-hidden">
+                        <input
+                          id="workspace-slug-input"
+                          type="text"
+                          value={workspaceSlugInput}
+                          onChange={(e) => {
+                            setWorkspaceSlugInput(e.target.value);
+                            if (workspaceError) setWorkspaceError('');
+                          }}
+                          placeholder="tuempresa"
+                          autoComplete="off"
+                          spellCheck={false}
+                          className="min-w-0 flex-1 bg-transparent px-3 py-2.5 text-sm font-mono text-[#172B4D] dark:text-[#B6C2CF] focus:outline-none"
+                        />
+                        <span className="flex items-center px-3 text-xs font-mono text-[#5E6C84] dark:text-[#8C9BAB] border-l border-[#DFE1E6] dark:border-[#38414A] bg-[#EBECF0]/60 dark:bg-[#22272B] whitespace-nowrap shrink-0">
+                          {APP_CONFIG.subdomainSuffix}.{APP_CONFIG.saasBaseDomain}
+                        </span>
+                      </div>
+                      {cleanWorkspaceSlug && (
+                        <p className="flex items-center gap-1.5 text-[11px] font-mono text-[#0052CC] dark:text-[#579DFF] truncate">
+                          <Globe className="h-3 w-3 shrink-0" />
+                          <span>{tenantSubdomainUrl(cleanWorkspaceSlug)}</span>
+                        </p>
+                      )}
+                      {workspaceError && (
+                        <p className="text-xs text-[#DE350B] dark:text-[#F87168]">{workspaceError}</p>
+                      )}
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2.5 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[42px]"
+                    >
+                      Ir a mi portal
+                      <ArrowRight className="h-4 w-4" />
+                    </button>
+                  </form>
+
+                  <div className="pt-4 border-t border-[#DFE1E6] dark:border-[#38414A] flex flex-wrap items-center justify-between gap-2 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+                    <span>¿Aún no tienes subdominio?</span>
+                    <a
+                      href="#solicitar"
+                      className="font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline whitespace-nowrap shrink-0"
+                    >
+                      Activar prueba 30 días
+                    </a>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="space-y-4">
+                    <div>
+                      <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                        Accesos rápidos de prueba ({APP_CONFIG.envLabel})
+                      </h2>
+                      <p className="mt-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+                        Visible solo en entornos de desarrollo y QA. En producción se muestra únicamente el buscador de espacio corporativo.
+                      </p>
+                    </div>
+
+                    <div className="divide-y divide-[#DFE1E6] dark:divide-[#38414A]">
+                      {tenants.slice(0, 4).map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => onOpenLogin(t.id)}
+                          className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-[#F4F5F7]/70 dark:hover:bg-[#2C333A]/60 px-2 -mx-2 rounded-md transition"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF] truncate">
+                              {t.name}
+                            </div>
+                            <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#0052CC] dark:text-[#579DFF] truncate">
+                              <Globe className="h-3 w-3 shrink-0" />
+                              <span>{tenantEntryDisplayUrl(t.slug)}</span>
+                            </div>
+                          </div>
+                          <span className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] whitespace-nowrap shrink-0">
+                            Entrar
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="pt-4 border-t border-[#DFE1E6] dark:border-[#38414A] flex items-center justify-between gap-3 text-xs">
+                    <span className="text-[#5E6C84] dark:text-[#8C9BAB]">
+                      Validar subdominio inexistente
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onSimulateUnknownSubdomain('noexiste')}
+                      className="font-mono text-[11px] text-[#0052CC] dark:text-[#579DFF] hover:underline whitespace-nowrap shrink-0"
+                    >
+                      Probar {tenantSubdomainUrl('noexiste')}
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </section>
@@ -423,58 +624,107 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
             {/* Controls */}
             <div className="lg:col-span-7 rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 space-y-6">
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-sm">
+                <div className="flex items-center justify-between gap-3 text-sm">
                   <label htmlFor="sim-consultants" className="font-medium text-[#172B4D] dark:text-[#B6C2CF]">
                     Consultores activos (sin RR.HH. / Gerente)
                   </label>
-                  <span className="font-mono text-base font-semibold tabular-nums text-[#0052CC] dark:text-[#579DFF]">
-                    {simConsultants}
-                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    aria-label="Cantidad exacta de consultores activos"
+                    value={consultantsDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setConsultantsDraft(raw);
+                      const parsed = Number(raw);
+                      if (raw !== '' && Number.isFinite(parsed) && parsed >= 1) {
+                        setSimConsultants(Math.min(1000, Math.round(parsed)));
+                      }
+                    }}
+                    onBlur={() => setConsultantsDraft(String(simConsultants))}
+                    className="w-20 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-2.5 py-1 text-right font-mono text-base font-semibold tabular-nums text-[#0052CC] dark:text-[#579DFF]"
+                  />
                 </div>
                 <input
                   id="sim-consultants"
                   type="range"
-                  min={5}
-                  max={600}
-                  step={5}
-                  value={simConsultants}
-                  onChange={(e) => setSimConsultants(Number(e.target.value))}
-                  className="w-full accent-[#0052CC]"
+                  min={0}
+                  max={CONSULTANT_SCALE.length - 1}
+                  step={1}
+                  value={consultantSliderIndex}
+                  onChange={(e) => updateConsultants(CONSULTANT_SCALE[Number(e.target.value)])}
+                  className="w-full accent-[#0052CC] cursor-pointer"
                 />
-                <div className="flex justify-between text-[11px] font-mono text-[#5E6C84] dark:text-[#8C9BAB]">
-                  <span>5</span>
-                  <span>15</span>
-                  <span>100</span>
-                  <span>250</span>
-                  <span>500</span>
-                  <span>600</span>
+                <div className="relative h-5 text-[11px] font-mono text-[#5E6C84] dark:text-[#8C9BAB]">
+                  {CONSULTANT_TICKS.map((tick) => {
+                    const isActive = simConsultants === tick.value;
+                    return (
+                      <button
+                        key={tick.value}
+                        type="button"
+                        onClick={() => updateConsultants(tick.value)}
+                        className={`absolute top-0 hover:text-[#0052CC] dark:hover:text-[#579DFF] transition ${tick.posClass} ${
+                          isActive ? 'font-semibold text-[#0052CC] dark:text-[#579DFF]' : ''
+                        }`}
+                      >
+                        {tick.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
               <div className="space-y-2">
-                <div className="flex items-center justify-between text-sm">
+                <div className="flex items-center justify-between gap-3 text-sm">
                   <label htmlFor="sim-clients" className="font-medium text-[#172B4D] dark:text-[#B6C2CF]">
                     Clientes finales atendidos
                   </label>
-                  <span className="font-mono text-base font-semibold tabular-nums text-[#0052CC] dark:text-[#579DFF]">
-                    {simClients >= 20 ? '20+' : simClients}
-                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    aria-label="Cantidad exacta de clientes finales atendidos"
+                    value={clientsDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setClientsDraft(raw);
+                      const parsed = Number(raw);
+                      if (raw !== '' && Number.isFinite(parsed) && parsed >= 1) {
+                        setSimClients(Math.min(100, Math.round(parsed)));
+                      }
+                    }}
+                    onBlur={() => setClientsDraft(String(simClients))}
+                    className="w-20 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-2.5 py-1 text-right font-mono text-base font-semibold tabular-nums text-[#0052CC] dark:text-[#579DFF]"
+                  />
                 </div>
                 <input
                   id="sim-clients"
                   type="range"
-                  min={1}
-                  max={25}
+                  min={CLIENT_SLIDER_MIN}
+                  max={CLIENT_SLIDER_MAX}
                   step={1}
-                  value={simClients}
-                  onChange={(e) => setSimClients(Number(e.target.value))}
-                  className="w-full accent-[#0052CC]"
+                  value={Math.min(CLIENT_SLIDER_MAX, simClients)}
+                  onChange={(e) => updateClients(Number(e.target.value))}
+                  className="w-full accent-[#0052CC] cursor-pointer"
                 />
-                <div className="flex justify-between text-[11px] font-mono text-[#5E6C84] dark:text-[#8C9BAB]">
-                  <span>1</span>
-                  <span>3</span>
-                  <span>10</span>
-                  <span>Ilimitados (11+)</span>
+                <div className="relative h-5 text-[11px] font-mono text-[#5E6C84] dark:text-[#8C9BAB]">
+                  {CLIENT_TICKS.map((tick, idx) => {
+                    const isLast = idx === CLIENT_TICKS.length - 1;
+                    const isActive = isLast ? simClients >= tick.value : simClients === tick.value;
+                    return (
+                      <button
+                        key={tick.value}
+                        type="button"
+                        onClick={() => updateClients(tick.value)}
+                        className={`absolute top-0 whitespace-nowrap hover:text-[#0052CC] dark:hover:text-[#579DFF] transition ${tick.posClass} ${
+                          isActive ? 'font-semibold text-[#0052CC] dark:text-[#579DFF]' : ''
+                        }`}
+                      >
+                        {tick.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -835,7 +1085,8 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
 
                   <div className="flex items-center justify-between gap-4 pt-2">
                     <span className="text-[11px] font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
-                      Est. {simConsultants} cons. · {simClients} {simClients === 1 ? 'cliente' : 'clientes'}
+                      Estimado del simulador: {simConsultants} consultores · {simClients}{' '}
+                      {simClients === 1 ? 'cliente' : 'clientes'}
                     </span>
                     <button
                       type="submit"

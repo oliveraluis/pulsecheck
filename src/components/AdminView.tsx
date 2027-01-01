@@ -2,11 +2,15 @@ import React, { useMemo, useState } from 'react';
 import {
   Building2,
   Download,
+  Laptop,
   Loader2,
   Lock,
   Plus,
   Search,
+  ShieldCheck,
   Sparkles,
+  UserPlus,
+  X,
 } from 'lucide-react';
 import { APP_CONFIG } from '../config/appConfig';
 import { fetchExecutiveSummaryWithAI } from '../lib/aiClient';
@@ -15,31 +19,80 @@ import type { ParsedEmployeeInput } from '../lib/excelImport';
 import { SAAS_PLANS, getTrialStatus, isUnlimitedClients } from '../lib/saasPlans';
 import type {
   AdjustmentRequest,
+  AttendanceRecord,
   AuditLogEvent,
   ConsultoraTenant,
   EmployeeRecord,
   ExecutiveSummaryResponse,
+  LeaveRequest,
   SiteLocation,
   SiteType,
   TeamMember,
+  TenantReportConfig,
+  TenantStaffRole,
 } from '../types';
-import { EmployeeDirectorySection } from './EmployeeDirectorySection';
+import {
+  EmployeeDirectorySection,
+  type CollaboratorTemplatePatch,
+} from './EmployeeDirectorySection';
+import { HrReportsSection } from './HrReportsSection';
 
 interface AdminViewProps {
   tenant?: ConsultoraTenant;
   tenantName?: string;
   members: TeamMember[];
   employees: EmployeeRecord[];
+  attendance?: AttendanceRecord[];
+  leaves?: LeaveRequest[];
   sites: SiteLocation[];
   auditLogs: AuditLogEvent[];
   adjustments: AdjustmentRequest[];
   isAdminUser: boolean;
+  isMasterAdmin?: boolean;
   decryptRole?: 'PLATFORM_OWNER' | 'ADMIN_MAESTRO' | 'ADMIN_RRHH';
   availableClients?: string[];
   availableSites?: string[];
   onAddSite: (payload: { name: string; type: SiteType; city: string; radiusMeters: number }) => Promise<void>;
   onImportEmployees: (rows: ParsedEmployeeInput[]) => Promise<void>;
+  onUpdateCollaboratorTemplate?: (patch: CollaboratorTemplatePatch) => void;
+  onUpdateReportConfig?: (nextConfig: TenantReportConfig) => void;
   onAuditPiiReveal?: (count: number) => void;
+  onAddStaffAccount?: (input: {
+    role: TenantStaffRole;
+    fullName: string;
+    email: string;
+    phone?: string;
+  }) => void;
+  onToggleStaffStatus?: (staffId: string) => void;
+}
+
+const SHARE_WIDTH_STEPS = [
+  'w-0',
+  'w-[5%]',
+  'w-[10%]',
+  'w-[15%]',
+  'w-[20%]',
+  'w-[25%]',
+  'w-[30%]',
+  'w-[35%]',
+  'w-[40%]',
+  'w-[45%]',
+  'w-[50%]',
+  'w-[55%]',
+  'w-[60%]',
+  'w-[65%]',
+  'w-[70%]',
+  'w-[75%]',
+  'w-[80%]',
+  'w-[85%]',
+  'w-[90%]',
+  'w-[95%]',
+  'w-full',
+] as const;
+
+function shareWidthClass(pct: number): string {
+  const clamped = Math.max(0, Math.min(100, Math.round(pct / 5) * 5));
+  return SHARE_WIDTH_STEPS[clamped / 5] || 'w-0';
 }
 
 export const AdminView: React.FC<AdminViewProps> = ({
@@ -47,16 +100,23 @@ export const AdminView: React.FC<AdminViewProps> = ({
   tenantName,
   members,
   employees,
+  attendance = [],
+  leaves = [],
   sites,
   auditLogs,
   adjustments,
   isAdminUser,
+  isMasterAdmin = false,
   decryptRole,
   availableClients,
   availableSites,
   onAddSite,
   onImportEmployees,
+  onUpdateCollaboratorTemplate,
+  onUpdateReportConfig,
   onAuditPiiReveal,
+  onAddStaffAccount,
+  onToggleStaffStatus,
 }) => {
   const [showSiteForm, setShowSiteForm] = useState(false);
   const [siteName, setSiteName] = useState('');
@@ -65,6 +125,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [siteRadius, setSiteRadius] = useState('150');
   const [savingSite, setSavingSite] = useState(false);
   const [siteError, setSiteError] = useState('');
+
+  const [showStaffForm, setShowStaffForm] = useState(false);
+  const [staffRole, setStaffRole] = useState<TenantStaffRole>('rrhh');
+  const [staffName, setStaffName] = useState('');
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffPhone, setStaffPhone] = useState('');
+  const [staffError, setStaffError] = useState('');
 
   const [auditSearch, setAuditSearch] = useState('');
   const [auditFilter, setAuditFilter] = useState<'TODOS' | 'INTEGRO' | 'AJUSTE_AUDITADO' | 'OBSERVADO'>('TODOS');
@@ -96,6 +163,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const totalHours = useMemo(
     () => clientBillingRows.reduce((sum, r) => sum + r.totalHours, 0),
     [clientBillingRows]
+  );
+
+  const activeConsultantsCount = useMemo(
+    () => members.filter((m) => m.status === 'en_jornada').length,
+    [members]
   );
 
   const pendingAdjustments = useMemo(
@@ -217,12 +289,126 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   };
 
+  const staffList = useMemo(() => tenant?.staffAccounts || [], [tenant?.staffAccounts]);
+  const activeHrCount = useMemo(() => {
+    const activeFromStaff = staffList.filter((s) => s.role === 'rrhh' && s.status === 'activo').length;
+    const legacyHr =
+      tenant?.hrEmail &&
+      !staffList.some((s) => s.email.toLowerCase() === tenant.hrEmail.toLowerCase())
+        ? 1
+        : 0;
+    return activeFromStaff + legacyHr;
+  }, [staffList, tenant?.hrEmail]);
+
+  const handleCreateStaff = (e: React.FormEvent) => {
+    e.preventDefault();
+    setStaffError('');
+    if (!tenant || !onAddStaffAccount) return;
+    if (trialInfo?.expired) {
+      setStaffError('La prueba gratuita venció. Activa un plan para crear cuentas de gestión.');
+      return;
+    }
+    const cleanName = staffName.trim();
+    const cleanEmail = staffEmail.trim().toLowerCase();
+    if (cleanName.length < 2) {
+      setStaffError('Ingresa el nombre completo del responsable.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setStaffError('Ingresa un correo corporativo válido.');
+      return;
+    }
+    if (
+      cleanEmail === tenant.managerEmail.toLowerCase() ||
+      staffList.some((s) => s.email.toLowerCase() === cleanEmail) ||
+      (tenant.hrEmail && tenant.hrEmail.toLowerCase() === cleanEmail)
+    ) {
+      setStaffError('Ese correo ya está asignado en el equipo de gestión de esta consultora.');
+      return;
+    }
+    if (staffRole === 'rrhh' && activeHrCount >= tenant.maxHrUsers) {
+      setStaffError(
+        `Tu plan ${planSpec?.label || tenant.plan} permite máximo ${tenant.maxHrUsers} ${
+          tenant.maxHrUsers === 1 ? 'cuenta RR.HH. activa' : 'cuentas RR.HH. activas'
+        }.`
+      );
+      return;
+    }
+
+    onAddStaffAccount({
+      role: staffRole,
+      fullName: cleanName,
+      email: cleanEmail,
+      phone: staffPhone.trim() || undefined,
+    });
+    setStaffName('');
+    setStaffEmail('');
+    setStaffPhone('');
+    setStaffRole('rrhh');
+    setShowStaffForm(false);
+  };
+
   return (
-    <div className="space-y-6">
-      {/* Live SaaS Plan & Quota Strip */}
+    <div className="space-y-4 sm:space-y-6">
+      {/* Mobile Compact HR Summary (2x2 KPIs + single-line plan info) */}
+      <section className="md:hidden space-y-3">
+        <div className="grid grid-cols-2 gap-3">
+          <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5">
+            <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Consultores</p>
+            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
+              {consultantMembersCount}
+              {tenant ? (
+                <span className="text-xs font-normal text-[#5E6C84] dark:text-[#8C9BAB]">
+                  /{tenant.maxConsultants}
+                </span>
+              ) : null}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5">
+            <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">En jornada hoy</p>
+            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#00875A] dark:text-[#4BCE97]">
+              {activeConsultantsCount}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5">
+            <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Horas semana</p>
+            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
+              {totalHours.toFixed(1)}h
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5">
+            <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Ajustes pend.</p>
+            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#FF991F] dark:text-[#F5CD47]">
+              {pendingAdjustments}
+            </p>
+          </div>
+        </div>
+
+        {tenant && trialInfo && planSpec && (
+          <p className="px-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+            <span className="font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+              Plan {planSpec.label}
+            </span>
+            {' · '}
+            <span
+              className={
+                trialInfo.expired
+                  ? 'text-[#DE350B] dark:text-[#F87168] font-medium'
+                  : trialInfo.isFreemium || trialInfo.expiringSoon
+                    ? 'text-[#FF991F] dark:text-[#F5CD47] font-medium'
+                    : 'text-[#00875A] dark:text-[#4BCE97] font-medium'
+              }
+            >
+              {trialInfo.label}
+            </span>
+          </p>
+        )}
+      </section>
+
+      {/* Desktop Live SaaS Plan & Quota Strip */}
       {tenant && trialInfo && planSpec && (
         <section
-          className={`rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs ${
+          className={`hidden md:flex rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border px-5 py-3.5 flex-row items-center justify-between gap-2 text-xs ${
             trialInfo.expired
               ? 'border-[#DE350B]/50 dark:border-[#F87168]/50'
               : trialInfo.isFreemium
@@ -267,7 +453,169 @@ export const AdminView: React.FC<AdminViewProps> = ({
         </section>
       )}
 
-      {/* HR / Provider Employee Roster & Excel Import */}
+      {/* Master Admin Only: Tenant Governance — Provision RR.HH. & Líderes / PM */}
+      {isMasterAdmin && tenant && onAddStaffAccount && (
+        <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
+          <div className="px-4 sm:px-6 py-4 border-b border-[#DFE1E6] dark:border-[#38414A] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0052CC] dark:text-[#579DFF]">
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>Gobernanza Admin Maestro</span>
+              </div>
+              <h2 className="mt-0.5 text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                Equipo de gestión (RR.HH. y Líderes / PM)
+              </h2>
+              <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
+                Habilita cuentas RR.HH. ({activeHrCount}/{tenant.maxHrUsers} cupo) para que den de alta a los colaboradores, o Líderes para aprobar solicitudes.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setStaffError('');
+                setShowStaffForm((prev) => !prev);
+              }}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] px-3.5 py-2 text-xs font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[40px] self-start sm:self-auto whitespace-nowrap shrink-0"
+            >
+              {showStaffForm ? <X className="h-3.5 w-3.5" /> : <UserPlus className="h-3.5 w-3.5" />}
+              {showStaffForm ? 'Cerrar' : 'Crear RR.HH. / Líder'}
+            </button>
+          </div>
+
+          {showStaffForm && (
+            <form
+              onSubmit={handleCreateStaff}
+              className="px-4 sm:px-6 py-4 bg-[#F4F5F7]/70 dark:bg-[#1D2125]/70 border-b border-[#DFE1E6] dark:border-[#38414A] grid grid-cols-1 sm:grid-cols-12 gap-3 items-end"
+            >
+              <div className="sm:col-span-3">
+                <label className="block text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
+                  Rol operativo *
+                </label>
+                <select
+                  value={staffRole}
+                  onChange={(e) => setStaffRole(e.target.value as TenantStaffRole)}
+                  className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs text-[#172B4D] dark:text-[#B6C2CF] min-h-[40px]"
+                >
+                  <option value="rrhh">RR.HH. (gestiona colaboradores)</option>
+                  <option value="lider">Líder / PM (aprueba equipo)</option>
+                </select>
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
+                  Nombre completo *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={staffName}
+                  onChange={(e) => setStaffName(e.target.value)}
+                  placeholder="Ej: Valeria Torres"
+                  className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs text-[#172B4D] dark:text-[#B6C2CF] min-h-[40px]"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
+                  Correo corporativo *
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={staffEmail}
+                  onChange={(e) => setStaffEmail(e.target.value)}
+                  placeholder="rrhh@consultora.pe"
+                  className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-mono text-[#172B4D] dark:text-[#B6C2CF] min-h-[40px]"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
+                  Teléfono
+                </label>
+                <input
+                  type="text"
+                  value={staffPhone}
+                  onChange={(e) => setStaffPhone(e.target.value)}
+                  placeholder="999888777"
+                  className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-mono text-[#172B4D] dark:text-[#B6C2CF] min-h-[40px]"
+                />
+              </div>
+              <div className="sm:col-span-1">
+                <button
+                  type="submit"
+                  className="w-full rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-3 py-2 text-xs font-semibold text-white dark:text-[#1D2125] min-h-[40px]"
+                >
+                  Alta
+                </button>
+              </div>
+              {staffError && (
+                <p className="sm:col-span-12 text-xs text-[#DE350B] dark:text-[#F87168]">{staffError}</p>
+              )}
+            </form>
+          )}
+
+          <div className="divide-y divide-[#DFE1E6] dark:divide-[#38414A]">
+            {tenant.hrEmail &&
+              !staffList.some((s) => s.email.toLowerCase() === tenant.hrEmail.toLowerCase()) && (
+                <div className="px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-medium text-[#172B4D] dark:text-[#B6C2CF]">
+                      Recursos Humanos (Inicial)
+                    </p>
+                    <p className="font-mono text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] truncate">
+                      {tenant.hrEmail} · RR.HH.
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-medium text-[#00875A] dark:text-[#4BCE97]">
+                    Activo
+                  </span>
+                </div>
+              )}
+
+            {staffList.length === 0 && !tenant.hrEmail ? (
+              <div className="px-4 sm:px-6 py-6 text-center text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+                Aún no has creado cuentas de RR.HH. ni Líderes. Pulsa “Crear RR.HH. / Líder” para delegar el alta de colaboradores.
+              </div>
+            ) : (
+              staffList.map((staff) => (
+                <div
+                  key={staff.id}
+                  className="px-4 sm:px-6 py-3 flex items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="font-medium text-[#172B4D] dark:text-[#B6C2CF] truncate">
+                      {staff.fullName}
+                    </p>
+                    <p className="font-mono text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] truncate">
+                      {staff.email} · {staff.role === 'rrhh' ? 'RR.HH.' : 'Líder / PM'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span
+                      className={
+                        staff.status === 'activo'
+                          ? 'text-[11px] font-medium text-[#00875A] dark:text-[#4BCE97]'
+                          : 'text-[11px] font-medium text-[#DE350B] dark:text-[#F87168]'
+                      }
+                    >
+                      {staff.status === 'activo' ? 'Activo' : 'Suspendido'}
+                    </span>
+                    {onToggleStaffStatus && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleStaffStatus(staff.id)}
+                        className="rounded-md border border-[#DFE1E6] dark:border-[#38414A] px-2.5 py-1.5 text-[11px] font-medium text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition min-h-[34px]"
+                      >
+                        {staff.status === 'activo' ? 'Suspender' : 'Reactivar'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Searchable Employee Roster (Compact cards + manual add on mobile; Full table + Excel on desktop) */}
       <EmployeeDirectorySection
         employees={employees}
         isAdminUser={isAdminUser}
@@ -279,11 +627,39 @@ export const AdminView: React.FC<AdminViewProps> = ({
         currentConsultants={consultantMembersCount}
         trialExpired={trialInfo?.expired}
         onImportEmployees={onImportEmployees}
+        onUpdateCollaboratorTemplate={onUpdateCollaboratorTemplate}
         onAuditPiiReveal={onAuditPiiReveal}
       />
 
-      {/* Executive AI Summary + Billing CSV Export */}
-      <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 space-y-5">
+      {/* Desktop-Only: HR Monthly Reports Hub (Specific + General + Peru Holidays + Excel .xlsx) */}
+      <HrReportsSection
+        tenant={tenant}
+        tenantName={tenantName || APP_CONFIG.tenantName}
+        members={members}
+        employees={employees}
+        attendance={attendance}
+        leaves={leaves}
+        isAdminUser={isAdminUser}
+        onUpdateReportConfig={onUpdateReportConfig}
+      />
+
+      {/* Mobile Desktop-Only Operations Hint */}
+      <section className="md:hidden rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-4 flex items-start gap-3">
+        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125]">
+          <Laptop className="h-4 w-4 text-[#0052CC] dark:text-[#579DFF]" />
+        </span>
+        <div className="min-w-0">
+          <p className="text-xs font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+            Reportes Excel y gestión masiva en escritorio
+          </p>
+          <p className="mt-0.5 text-xs text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
+            Abre PulseCheck desde tu laptop para exportar los reportes mensuales Excel (específico y general), configurar feriados, importar padrón o revisar el Audit Log completo.
+          </p>
+        </div>
+      </section>
+
+      {/* Desktop-Only: Executive AI Summary + Billing CSV Export */}
+      <section className="hidden md:block rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
@@ -316,7 +692,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
           </div>
         </div>
 
-        {/* Clean client progress bars */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {clientBillingRows.map((row) => {
             const share = totalHours > 0 ? Math.round((row.totalHours / totalHours) * 100) : 0;
@@ -332,8 +707,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 </div>
                 <div className="h-1.5 w-full rounded-full bg-[#EBECF0] dark:bg-[#2C333A] overflow-hidden">
                   <div
-                    className="h-full rounded-full bg-[#0052CC] dark:bg-[#579DFF]"
-                    style={{ width: `${share}%` }}
+                    className={`h-full rounded-full bg-[#0052CC] dark:bg-[#579DFF] ${shareWidthClass(share)}`}
                   />
                 </div>
                 <p className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
@@ -364,8 +738,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
         )}
       </section>
 
-      {/* Sites & Geofences */}
-      <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
+      {/* Desktop-Only: Sites & Geofences */}
+      <section className="hidden md:block rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 border-b border-[#DFE1E6] dark:border-[#38414A]">
           <div>
             <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
@@ -500,8 +874,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
         </div>
       </section>
 
-      {/* Immutable Audit Log */}
-      <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
+      {/* Desktop-Only: Immutable Audit Log */}
+      <section className="hidden md:block rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 px-6 py-4 border-b border-[#DFE1E6] dark:border-[#38414A]">
           <div>
             <div className="flex items-center gap-2">

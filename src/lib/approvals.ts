@@ -1,4 +1,11 @@
-import type { AdjustmentRequest, RequesterGovernanceRole, TeamMember } from '../types';
+import type { RequesterGovernanceRole, TeamMember } from '../types';
+
+export interface ApprovableRequestLike {
+  status: string;
+  anonymizedId: string;
+  ownerUid?: string;
+  requesterRole?: RequesterGovernanceRole;
+}
 
 export interface ApproverContext {
   uid?: string | null;
@@ -15,7 +22,7 @@ export interface ApprovalPermission {
 }
 
 export function inferRequesterRole(
-  request: AdjustmentRequest,
+  request: ApprovableRequestLike,
   members: TeamMember[]
 ): RequesterGovernanceRole {
   if (request.requesterRole) return request.requesterRole;
@@ -59,7 +66,7 @@ export function approverAuditRoleLabel(approver: ApproverContext): string {
 }
 
 export function canApproveAdjustment(
-  request: AdjustmentRequest,
+  request: ApprovableRequestLike,
   approver: ApproverContext,
   members: TeamMember[]
 ): ApprovalPermission {
@@ -70,11 +77,12 @@ export function canApproveAdjustment(
   const requesterRole = inferRequesterRole(request, members);
   const isSelfByAnon =
     Boolean(approver.anonymizedId) && request.anonymizedId === approver.anonymizedId;
+  const reqOwnerUid = request.ownerUid || '';
   const isSelfByUid =
     Boolean(approver.uid) &&
-    Boolean(request.ownerUid) &&
-    request.ownerUid === approver.uid &&
-    !request.ownerUid.startsWith('hr_seed');
+    Boolean(reqOwnerUid) &&
+    reqOwnerUid === approver.uid &&
+    !reqOwnerUid.startsWith('hr_seed');
 
   // Strict Segregation of Duties: nobody can approve their own request
   if (isSelfByAnon || isSelfByUid) {

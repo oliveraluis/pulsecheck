@@ -1,35 +1,49 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
   BellRing,
+  Check,
+  Copy,
+  Download,
+  Fingerprint,
   KeyRound,
   Loader2,
+  Lock,
   Mail,
   Moon,
   Shield,
+  ShieldCheck,
   Smartphone,
   Sun,
 } from 'lucide-react';
 import { APP_CONFIG } from '../config/appConfig';
-import { generateOtpCode } from '../lib/deviceAuth';
+import {
+  bootstrapOwnerPrivateKey,
+  canUsePlatformPasskey,
+  fetchOwnerAuthStatus,
+  getTrustedDevice,
+  requestOwner2FAChallenge,
+  requestServerLoginOtp,
+  verifyExistingTrustedDeviceForLogin,
+  verifyOwner2FA,
+  verifyServerLoginOtp,
+  type OwnerAuthStatus,
+  type TrustedDeviceRecord,
+} from '../lib/deviceAuth';
 import { lookupIdentifierHash } from '../lib/piiCrypto';
 import { tenantSubdomainUrl } from '../lib/tenantSeed';
 import {
   HR_ADMIN_EMAIL,
-  HR_DEMO_OTP,
   LEADER_DEMO_EMAIL,
-  LEADER_DEMO_OTP,
   LEADER2_DEMO_EMAIL,
-  LEADER2_DEMO_OTP,
   MASTER_ADMIN_EMAIL,
-  MASTER_ADMIN_OTP,
   PLATFORM_OWNER_EMAIL,
-  PLATFORM_OWNER_OTP,
   type ConsultoraTenant,
   type EmployeeRecord,
   type OtpChannel,
   type OtpSession,
+  type TenantStaffAccount,
 } from '../types';
 import { OfflineIndicator } from './OfflineIndicator';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -44,8 +58,20 @@ interface AccessScreenProps {
   signingInGoogle: boolean;
   googleError: string;
   onGoogleSignIn: () => void;
-  onOtpAuthenticated: (session: OtpSession) => void;
+  onOtpAuthenticated: (session: OtpSession, ownerToken?: string) => void;
   onBackHome?: () => void;
+}
+
+type AccessStep = 'identify' | 'channel' | 'otp' | 'owner_key' | 'owner_otp';
+
+interface PendingIdentity {
+  role: 'master' | 'hr' | 'leader1' | 'leader2' | 'staff_hr' | 'staff_leader' | 'employee';
+  email: string;
+  userKey: string;
+  displayName: string;
+  phone?: string;
+  employee?: EmployeeRecord;
+  staff?: TenantStaffAccount;
 }
 
 function maskEmail(email: string): string {
@@ -75,149 +101,50 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
   onBackHome,
 }) => {
   const [identifier, setIdentifier] = useState('');
-  const [step, setStep] = useState<'identify' | 'channel' | 'otp'>('identify');
+  const [step, setStep] = useState<AccessStep>('identify');
   const [error, setError] = useState('');
-  const [matchedEmployee, setMatchedEmployee] = useState<EmployeeRecord | null>(null);
-  const [flowRole, setFlowRole] = useState<'owner' | 'master' | 'hr' | 'leader1' | 'leader2' | 'employee'>('employee');
+  const [busy, setBusy] = useState(false);
+
+  // Pending tenant user identity
+  const [pendingUser, setPendingUser] = useState<PendingIdentity | null>(null);
   const [channel, setChannel] = useState<OtpChannel>('email');
-  const [expectedOtp, setExpectedOtp] = useState('');
+  const [trustedDeviceForPending, setTrustedDeviceForPending] = useState<TrustedDeviceRecord | null>(null);
+  const [passkeyAvailable, setPasskeyAvailable] = useState(false);
+  const [verifyingPasskey, setVerifyingPasskey] = useState(false);
+
+  // Server-backed OTP state (Login & Owner 2FA)
+  const [challengeId, setChallengeId] = useState('');
+  const [otpDeliveryMode, setOtpDeliveryMode] = useState<'dev_preview' | 'email' | null>(null);
+  const [maskedDestination, setMaskedDestination] = useState('');
+  const [previewOtpCode, setPreviewOtpCode] = useState('');
   const [otpInput, setOtpInput] = useState('');
-  const [showBanner, setShowBanner] = useState(false);
 
-  const handleIdentifySubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError('');
-    const raw = identifier.trim().toLowerCase();
-    if (raw.length < 4) {
-      setError('Ingresa tu correo corporativo, DNI o número de teléfono.');
-      return;
-    }
+  // Platform Owner 2FA state (Private Key + OTP; NEVER stored in localStorage)
+  const [ownerStatus, setOwnerStatus] = useState<OwnerAuthStatus | null>(null);
+  const [loadingOwnerStatus, setLoadingOwnerStatus] = useState(false);
+  const [ownerPrivateKeyInput, setOwnerPrivateKeyInput] = useState('');
+  const [bootstrappedKey, setBootstrappedKey] = useState<{
+    privateKey: string;
+    keyHash: string;
+    createdAtIso: string;
+  } | null>(null);
+  const [copiedKey, setCopiedKey] = useState(false);
 
-    if (raw === PLATFORM_OWNER_EMAIL.toLowerCase()) {
-      setFlowRole('owner');
-      setMatchedEmployee(null);
-      setChannel('email');
-      setExpectedOtp(PLATFORM_OWNER_OTP);
-      setOtpInput('');
-      setShowBanner(true);
-      setStep('otp');
-      return;
-    }
+  const isDevQuickAllowed = APP_CONFIG.isDevelopment && APP_CONFIG.enableMocks;
 
-    if (raw === MASTER_ADMIN_EMAIL.toLowerCase() || raw === activeTenant.managerEmail.toLowerCase()) {
-      setFlowRole('master');
-      setMatchedEmployee(null);
-      setChannel('email');
-      setExpectedOtp(MASTER_ADMIN_OTP);
-      setOtpInput('');
-      setShowBanner(true);
-      setStep('otp');
-      return;
-    }
+  useEffect(() => {
+    let active = true;
+    void canUsePlatformPasskey().then((ok) => {
+      if (active) setPasskeyAvailable(ok);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
-    if (raw === HR_ADMIN_EMAIL.toLowerCase() || raw === activeTenant.hrEmail.toLowerCase()) {
-      setFlowRole('hr');
-      setMatchedEmployee(null);
-      setChannel('email');
-      setExpectedOtp(HR_DEMO_OTP);
-      setOtpInput('');
-      setShowBanner(true);
-      setStep('otp');
-      return;
-    }
-
-    if (raw === LEADER_DEMO_EMAIL.toLowerCase()) {
-      setFlowRole('leader1');
-      setMatchedEmployee(null);
-      setChannel('email');
-      setExpectedOtp(LEADER_DEMO_OTP);
-      setOtpInput('');
-      setShowBanner(true);
-      setStep('otp');
-      return;
-    }
-
-    if (raw === LEADER2_DEMO_EMAIL.toLowerCase()) {
-      setFlowRole('leader2');
-      setMatchedEmployee(null);
-      setChannel('email');
-      setExpectedOtp(LEADER2_DEMO_OTP);
-      setOtpInput('');
-      setShowBanner(true);
-      setStep('otp');
-      return;
-    }
-
-    const cleanPhone = raw.replace(/\s+/g, '');
-    const idHash = await lookupIdentifierHash(raw);
-    const found = directory.find(
-      (emp) =>
-        (idHash &&
-          (emp.emailHash === idHash || emp.dniHash === idHash || emp.phoneHash === idHash)) ||
-        emp.email.toLowerCase() === raw ||
-        emp.dni.toLowerCase() === raw ||
-        emp.phone.replace(/\s+/g, '') === cleanPhone
-    );
-
-    if (!found) {
-      setError(
-        'Este usuario no figura en el padrón. Solo Recursos Humanos o tu proveedor puede habilitar tu acceso.'
-      );
-      return;
-    }
-
-    if (found.status === 'inactivo') {
-      setError('Tu cuenta se encuentra inactiva. Contacta a Recursos Humanos.');
-      return;
-    }
-
-    setFlowRole('employee');
-    setMatchedEmployee(found);
-    setOtpInput('');
-    setStep('channel');
-  };
-
-  const handleChooseChannel = (chosen: OtpChannel) => {
-    setChannel(chosen);
-    const code = generateOtpCode();
-    setExpectedOtp(code);
-    setOtpInput('');
-    setError('');
-    setShowBanner(true);
-    setStep('otp');
-  };
-
-  const verifyOtp = (candidate: string) => {
-    const clean = candidate.replace(/\D/g, '').slice(0, 6);
-    if (clean.length < 6) {
-      setError('Ingresa los 6 dígitos del código OTP.');
-      return;
-    }
-    if (clean !== expectedOtp) {
-      setError('Código OTP incorrecto. Verifica e intenta nuevamente.');
-      return;
-    }
-    setShowBanner(false);
-    setError('');
-
-    if (flowRole === 'owner') {
-      onOtpAuthenticated({
-        kind: 'platform_owner',
-        tenantId: activeTenant.id,
-        email: PLATFORM_OWNER_EMAIL,
-        displayName: 'Dueño SaaS (Backoffice)',
-        anonymizedId: 'PLATFORM-OWNER',
-        isPlatformOwner: true,
-        isMasterAdmin: true,
-        isAdmin: true,
-        isLeader: true,
-        needsOnboarding: false,
-      });
-      return;
-    }
-
-    if (flowRole === 'master') {
-      onOtpAuthenticated({
+  const buildSessionForPending = (target: PendingIdentity): OtpSession => {
+    if (target.role === 'master') {
+      return {
         kind: 'master_otp',
         tenantId: activeTenant.id,
         email: activeTenant.managerEmail,
@@ -228,15 +155,41 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         isAdmin: true,
         isLeader: true,
         needsOnboarding: false,
-      });
-      return;
+      };
     }
-
-    if (flowRole === 'hr') {
-      onOtpAuthenticated({
+    if (target.role === 'staff_hr' && target.staff) {
+      return {
         kind: 'hr_otp',
         tenantId: activeTenant.id,
-        email: activeTenant.hrEmail,
+        email: target.staff.email,
+        displayName: `${target.staff.fullName} (RR.HH.)`,
+        anonymizedId: `RRHH-${target.staff.id.slice(-4).toUpperCase()}`,
+        isPlatformOwner: false,
+        isMasterAdmin: false,
+        isAdmin: true,
+        isLeader: true,
+        needsOnboarding: false,
+      };
+    }
+    if (target.role === 'staff_leader' && target.staff) {
+      return {
+        kind: 'leader_otp',
+        tenantId: activeTenant.id,
+        email: target.staff.email,
+        displayName: `${target.staff.fullName} (Líder / PM)`,
+        anonymizedId: `LID-${target.staff.id.slice(-4).toUpperCase()}`,
+        isPlatformOwner: false,
+        isMasterAdmin: false,
+        isAdmin: false,
+        isLeader: true,
+        needsOnboarding: false,
+      };
+    }
+    if (target.role === 'hr') {
+      return {
+        kind: 'hr_otp',
+        tenantId: activeTenant.id,
+        email: activeTenant.hrEmail || HR_ADMIN_EMAIL,
         displayName: 'Recursos Humanos',
         anonymizedId: 'RRHH-0001',
         isPlatformOwner: false,
@@ -244,12 +197,10 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         isAdmin: true,
         isLeader: true,
         needsOnboarding: false,
-      });
-      return;
+      };
     }
-
-    if (flowRole === 'leader1') {
-      onOtpAuthenticated({
+    if (target.role === 'leader1') {
+      return {
         kind: 'leader_otp',
         tenantId: activeTenant.id,
         email: LEADER_DEMO_EMAIL,
@@ -260,12 +211,10 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         isAdmin: false,
         isLeader: true,
         needsOnboarding: false,
-      });
-      return;
+      };
     }
-
-    if (flowRole === 'leader2') {
-      onOtpAuthenticated({
+    if (target.role === 'leader2') {
+      return {
         kind: 'leader_otp',
         tenantId: activeTenant.id,
         email: LEADER2_DEMO_EMAIL,
@@ -276,47 +225,376 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         isAdmin: false,
         isLeader: true,
         needsOnboarding: false,
-      });
+      };
+    }
+    const emp = target.employee!;
+    return {
+      kind: 'employee_otp',
+      tenantId: activeTenant.id,
+      email: emp.email,
+      displayName: emp.fullName,
+      employeeId: emp.id,
+      anonymizedId: emp.anonymizedId,
+      isPlatformOwner: false,
+      isMasterAdmin: false,
+      isAdmin: false,
+      isLeader: false,
+      needsOnboarding: !emp.onboarded,
+    };
+  };
+
+  const dispatchServerOtpForUser = async (target: PendingIdentity, chosenChannel: OtpChannel) => {
+    setBusy(true);
+    setError('');
+    setChannel(chosenChannel);
+    const res = await requestServerLoginOtp({
+      tenantId: activeTenant.id,
+      userKey: target.userKey,
+      email: target.email,
+      userName: target.displayName,
+    });
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setChallengeId(res.challengeId);
+    setOtpDeliveryMode(res.deliveryMode);
+    setMaskedDestination(res.maskedDestination);
+    setPreviewOtpCode(res.previewCode || '');
+    setOtpInput('');
+    setStep('otp');
+  };
+
+  const handleIdentifySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    const raw = identifier.trim().toLowerCase();
+    if (raw.length < 4) {
+      setError('Ingresa tu correo corporativo, DNI o número de teléfono.');
       return;
     }
 
-    if (matchedEmployee) {
-      onOtpAuthenticated({
-        kind: 'employee_otp',
-        tenantId: activeTenant.id,
-        email: matchedEmployee.email,
-        displayName: matchedEmployee.fullName,
-        employeeId: matchedEmployee.id,
-        anonymizedId: matchedEmployee.anonymizedId,
-        isPlatformOwner: false,
-        isMasterAdmin: false,
-        isAdmin: false,
-        isLeader: false,
-        needsOnboarding: !matchedEmployee.onboarded,
-      });
+    // 1. PulseCheck Platform Owner (Hardened 2FA: Private Key + Server OTP)
+    if (raw === PLATFORM_OWNER_EMAIL.toLowerCase()) {
+      setPendingUser(null);
+      setOwnerPrivateKeyInput('');
+      setBootstrappedKey(null);
+      setChallengeId('');
+      setPreviewOtpCode('');
+      setOtpInput('');
+      setStep('owner_key');
+      setLoadingOwnerStatus(true);
+      const st = await fetchOwnerAuthStatus();
+      setOwnerStatus(st);
+      setLoadingOwnerStatus(false);
+      return;
+    }
+
+    let resolved: PendingIdentity | null = null;
+
+    // 2. Tenant Admin Maestro (Gerente de Servicio)
+    if (
+      raw === activeTenant.managerEmail.toLowerCase() ||
+      (APP_CONFIG.enableMocks && raw === MASTER_ADMIN_EMAIL.toLowerCase())
+    ) {
+      resolved = {
+        role: 'master',
+        email: activeTenant.managerEmail.toLowerCase(),
+        userKey: activeTenant.managerEmail.toLowerCase(),
+        displayName: activeTenant.managerName,
+        phone: activeTenant.managerPhone,
+      };
+    }
+
+    // 3. Dynamically provisioned tenant staff (RR.HH. or Líder / PM created by Admin Maestro)
+    if (!resolved && activeTenant.staffAccounts && activeTenant.staffAccounts.length > 0) {
+      const staffMatch = activeTenant.staffAccounts.find(
+        (s) => s.email.trim().toLowerCase() === raw
+      );
+      if (staffMatch) {
+        if (staffMatch.status === 'inactivo') {
+          setError('Tu cuenta de gestión está suspendida. Contacta al Admin Maestro de tu consultora.');
+          return;
+        }
+        resolved = {
+          role: staffMatch.role === 'rrhh' ? 'staff_hr' : 'staff_leader',
+          email: staffMatch.email.toLowerCase(),
+          userKey: staffMatch.email.toLowerCase(),
+          displayName: staffMatch.fullName,
+          phone: staffMatch.phone,
+          staff: staffMatch,
+        };
+      }
+    }
+
+    // 4. Initial / Legacy HR Admin or DEV demo leaders
+    if (
+      !resolved &&
+      ((activeTenant.hrEmail && raw === activeTenant.hrEmail.toLowerCase()) ||
+        (APP_CONFIG.enableMocks && raw === HR_ADMIN_EMAIL.toLowerCase()))
+    ) {
+      const hrEmail = (activeTenant.hrEmail || HR_ADMIN_EMAIL).toLowerCase();
+      resolved = {
+        role: 'hr',
+        email: hrEmail,
+        userKey: hrEmail,
+        displayName: 'Recursos Humanos',
+      };
+    }
+
+    if (!resolved && APP_CONFIG.enableMocks && raw === LEADER_DEMO_EMAIL.toLowerCase()) {
+      resolved = {
+        role: 'leader1',
+        email: LEADER_DEMO_EMAIL.toLowerCase(),
+        userKey: LEADER_DEMO_EMAIL.toLowerCase(),
+        displayName: 'Diego Paredes',
+      };
+    }
+
+    if (!resolved && APP_CONFIG.enableMocks && raw === LEADER2_DEMO_EMAIL.toLowerCase()) {
+      resolved = {
+        role: 'leader2',
+        email: LEADER2_DEMO_EMAIL.toLowerCase(),
+        userKey: LEADER2_DEMO_EMAIL.toLowerCase(),
+        displayName: 'Camila Mendoza',
+      };
+    }
+
+    // 5. Collaborator directory lookup (blind index + fallback)
+    if (!resolved) {
+      const cleanPhone = raw.replace(/\s+/g, '');
+      const idHash = await lookupIdentifierHash(raw);
+      const found = directory.find(
+        (emp) =>
+          (idHash &&
+            (emp.emailHash === idHash || emp.dniHash === idHash || emp.phoneHash === idHash)) ||
+          emp.email.toLowerCase() === raw ||
+          emp.dni.toLowerCase() === raw ||
+          emp.phone.replace(/\s+/g, '') === cleanPhone
+      );
+
+      if (!found) {
+        setError(
+          'Este usuario no figura en el padrón. Solo Recursos Humanos o el Admin Maestro puede habilitar tu acceso.'
+        );
+        return;
+      }
+
+      if (found.status === 'inactivo') {
+        setError('Tu cuenta se encuentra inactiva. Contacta a Recursos Humanos.');
+        return;
+      }
+
+      resolved = {
+        role: 'employee',
+        email: found.email.toLowerCase(),
+        userKey: found.email.toLowerCase(),
+        displayName: found.fullName,
+        phone: found.phone,
+        employee: found,
+      };
+    }
+
+    setPendingUser(resolved);
+    const linkedDevice = getTrustedDevice(activeTenant.id, resolved.userKey);
+    setTrustedDeviceForPending(linkedDevice);
+
+    // If collaborator OR user already has a linked Face ID / Passkey device on this phone, let them choose Face ID or OTP
+    if (resolved.role === 'employee' || (linkedDevice && passkeyAvailable)) {
+      setStep('channel');
+      return;
+    }
+
+    // Otherwise dispatch OTP directly to their corporate email
+    await dispatchServerOtpForUser(resolved, 'email');
+  };
+
+  const handlePasskeyQuickLogin = async () => {
+    if (!pendingUser) return;
+    setVerifyingPasskey(true);
+    setError('');
+    const result = await verifyExistingTrustedDeviceForLogin({
+      tenantId: activeTenant.id,
+      userKey: pendingUser.userKey,
+    });
+    setVerifyingPasskey(false);
+    if (!result.ok) {
+      setError(result.message || 'No se pudo validar con Face ID / Huella. Usa código OTP.');
+      return;
+    }
+    onOtpAuthenticated(buildSessionForPending(pendingUser));
+  };
+
+  const handleVerifyLoginOtp = async (candidate: string) => {
+    if (!pendingUser) return;
+    const clean = candidate.replace(/\D/g, '').slice(0, 6);
+    if (clean.length < 6) {
+      setError('Ingresa los 6 dígitos del código OTP.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    const res = await verifyServerLoginOtp({ challengeId, code: clean });
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setPreviewOtpCode('');
+    onOtpAuthenticated(buildSessionForPending(pendingUser));
+  };
+
+  // --- Platform Owner 2FA Handlers ---
+  const handleBootstrapOwnerKey = async () => {
+    setBusy(true);
+    setError('');
+    const res = await bootstrapOwnerPrivateKey(PLATFORM_OWNER_EMAIL);
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setBootstrappedKey({
+      privateKey: res.privateKey,
+      keyHash: res.keyHash,
+      createdAtIso: res.createdAtIso,
+    });
+    setOwnerPrivateKeyInput(res.privateKey);
+    const st = await fetchOwnerAuthStatus();
+    if (st) setOwnerStatus(st);
+  };
+
+  const handleCopyBootstrappedKey = async () => {
+    if (!bootstrappedKey) return;
+    try {
+      await navigator.clipboard.writeText(bootstrappedKey.privateKey);
+      setCopiedKey(true);
+      window.setTimeout(() => setCopiedKey(false), 2000);
+    } catch {
+      setError('No se pudo copiar al portapapeles. Usa “Descargar archivo .key”.');
     }
   };
 
-  const handleOtpInputChange = (val: string) => {
-    const digits = val.replace(/\D/g, '').slice(0, 6);
-    setOtpInput(digits);
+  const handleDownloadOwnerKeyFile = () => {
+    if (!bootstrappedKey) return;
+    const content = [
+      '# PulseCheck — Llave Privada Maestra (CONFIDENCIAL)',
+      `# Generada: ${bootstrappedKey.createdAtIso}`,
+      `# Correo propietario: ${PLATFORM_OWNER_EMAIL}`,
+      '#',
+      '# 1) Guarda este archivo en tu gestor de contraseñas (1Password / Bitwarden) o bóveda cifrada.',
+      '# 2) Configura PLATFORM_OWNER_MASTER_KEY (o PLATFORM_OWNER_KEY_HASH) en Render Secrets.',
+      '# 3) Elimina este archivo de la carpeta Descargas luego de resguardarlo.',
+      '',
+      `PLATFORM_OWNER_EMAIL=${PLATFORM_OWNER_EMAIL}`,
+      `PLATFORM_OWNER_MASTER_KEY=${bootstrappedKey.privateKey}`,
+      `PLATFORM_OWNER_KEY_HASH=${bootstrappedKey.keyHash}`,
+      '',
+    ].join('\n');
+
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `pulsecheck-owner-master.key`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleOwnerKeySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setError('');
-    if (digits.length === 6 && digits === expectedOtp) {
-      verifyOtp(digits);
+    const key = ownerPrivateKeyInput.trim();
+    if (key.length < 16) {
+      setError('Ingresa tu llave privada maestra completa (mínimo 16 caracteres).');
+      return;
     }
+    setBusy(true);
+    const res = await requestOwner2FAChallenge({
+      email: PLATFORM_OWNER_EMAIL,
+      privateKey: key,
+    });
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    // Immediately clear private key from component state once validated by server
+    setOwnerPrivateKeyInput('');
+    setBootstrappedKey(null);
+    setChallengeId(res.challengeId);
+    setOtpDeliveryMode(res.deliveryMode);
+    setMaskedDestination(res.maskedDestination);
+    setPreviewOtpCode(res.previewCode || '');
+    setOtpInput('');
+    setStep('owner_otp');
+  };
+
+  const handleVerifyOwnerOtp = async (candidate: string) => {
+    const clean = candidate.replace(/\D/g, '').slice(0, 6);
+    if (clean.length < 6) {
+      setError('Ingresa los 6 dígitos del código 2FA.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    const res = await verifyOwner2FA({ challengeId, code: clean });
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setPreviewOtpCode('');
+    onOtpAuthenticated(
+      {
+        kind: 'platform_owner',
+        tenantId: activeTenant.id,
+        email: PLATFORM_OWNER_EMAIL,
+        displayName: 'Dueño SaaS (Backoffice)',
+        anonymizedId: 'PLATFORM-OWNER',
+        isPlatformOwner: true,
+        isMasterAdmin: true,
+        isAdmin: true,
+        isLeader: true,
+        needsOnboarding: false,
+      },
+      res.ownerToken
+    );
+  };
+
+  const handleDevOwnerQuickBypass = () => {
+    if (!isDevQuickAllowed) return;
+    onOtpAuthenticated({
+      kind: 'platform_owner',
+      tenantId: activeTenant.id,
+      email: PLATFORM_OWNER_EMAIL,
+      displayName: 'Dueño SaaS (Backoffice DEV)',
+      anonymizedId: 'PLATFORM-OWNER',
+      isPlatformOwner: true,
+      isMasterAdmin: true,
+      isAdmin: true,
+      isLeader: true,
+      needsOnboarding: false,
+    });
   };
 
   const resetToStart = () => {
     setStep('identify');
-    setShowBanner(false);
     setError('');
     setOtpInput('');
+    setPreviewOtpCode('');
+    setChallengeId('');
+    setOwnerPrivateKeyInput('');
+    setBootstrappedKey(null);
   };
 
   return (
     <div className="min-h-screen bg-[#F4F5F7] dark:bg-[#1D2125] flex flex-col">
-      {/* Simulated push/email OTP banner */}
-      {showBanner && step === 'otp' && (
+      {/* DEV-Only OTP Preview Banner (server NEVER returns previewCode in QA / Production) */}
+      {previewOtpCode && otpDeliveryMode === 'dev_preview' && (step === 'otp' || step === 'owner_otp') && (
         <div
           role="status"
           className="fixed top-4 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-sm rounded-xl border border-[#0052CC]/30 dark:border-[#579DFF]/40 bg-[#FFFFFF] dark:bg-[#22272B] px-4 py-3 shadow-lg flex items-center justify-between gap-3"
@@ -327,27 +605,27 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
             </span>
             <div className="min-w-0">
               <p className="text-[11px] font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
-                {flowRole === 'owner'
-                  ? 'OTP Backoffice SaaS (simulado)'
-                  : flowRole === 'master'
-                    ? 'OTP Admin Maestro (simulado)'
-                    : flowRole === 'hr'
-                      ? 'OTP RR.HH. (simulado)'
-                      : flowRole === 'leader1' || flowRole === 'leader2'
-                        ? 'OTP Líder Técnico (simulado)'
-                        : channel === 'email'
-                          ? 'OTP enviado al correo (simulado)'
-                          : 'OTP enviado por SMS (simulado)'}
+                {step === 'owner_otp'
+                  ? '2FA Super Admin (vista previa DEV)'
+                  : 'OTP de acceso (vista previa DEV)'}
               </p>
               <p className="font-mono text-lg font-semibold tracking-widest tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
-                {expectedOtp}
+                {previewOtpCode}
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={() => handleOtpInputChange(expectedOtp)}
-            className="rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-3 py-1.5 text-xs font-medium text-white dark:text-[#1D2125] whitespace-nowrap shrink-0"
+            disabled={busy}
+            onClick={() => {
+              setOtpInput(previewOtpCode);
+              if (step === 'owner_otp') {
+                void handleVerifyOwnerOtp(previewOtpCode);
+              } else {
+                void handleVerifyLoginOtp(previewOtpCode);
+              }
+            }}
+            className="rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-3 py-1.5 text-xs font-medium text-white dark:text-[#1D2125] whitespace-nowrap shrink-0 disabled:opacity-50"
           >
             Usar código
           </button>
@@ -355,7 +633,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       )}
 
       <header className="w-full border-b border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B]">
-        <div className="mx-auto max-w-6xl px-5 h-14 flex items-center justify-between gap-4">
+        <div className="mx-auto max-w-6xl px-4 sm:px-5 h-14 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
             <span className="flex h-7 w-7 items-center justify-center rounded-md bg-[#0052CC] dark:bg-[#579DFF]">
               <Activity className="h-4 w-4 text-white dark:text-[#1D2125]" />
@@ -391,20 +669,30 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center p-5">
-        <div className="w-full max-w-md rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-7 sm:p-8">
+      <main className="flex-1 flex items-center justify-center p-4 sm:p-5">
+        <div className="w-full max-w-md rounded-2xl sm:rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 sm:p-8">
           <div className="text-center">
             <span className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-[#0052CC] dark:bg-[#579DFF]">
-              <Activity className="h-5 w-5 text-white dark:text-[#1D2125]" />
+              {step === 'owner_key' || step === 'owner_otp' ? (
+                <ShieldCheck className="h-5 w-5 text-white dark:text-[#1D2125]" />
+              ) : (
+                <Activity className="h-5 w-5 text-white dark:text-[#1D2125]" />
+              )}
             </span>
             <h1 className="mt-4 text-xl font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] text-balance">
-              {activeTenant.name}
+              {step === 'owner_key' || step === 'owner_otp'
+                ? 'Acceso Maestro PulseCheck'
+                : activeTenant.name}
             </h1>
             <p className="mt-1 font-mono text-[11px] text-[#0052CC] dark:text-[#579DFF]">
-              {tenantSubdomainUrl(activeTenant.slug)}
+              {step === 'owner_key' || step === 'owner_otp'
+                ? '2FA Obligatorio · Llave Privada + OTP'
+                : tenantSubdomainUrl(activeTenant.slug)}
             </p>
             <p className="mt-1.5 text-xs text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
-              Control de asistencia con PII cifrada (AES-256-GCM). Sin autoregistro.
+              {step === 'owner_key' || step === 'owner_otp'
+                ? 'Consola protegida para crear consultoras y sus administradores maestros.'
+                : 'Control de asistencia con biometría local y PII cifrada. Sin autoregistro.'}
             </p>
             {APP_CONFIG.enableMocks && tenants.length > 1 && step === 'identify' && (
               <div className="mt-3">
@@ -424,6 +712,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
             )}
           </div>
 
+          {/* STEP 1: IDENTIFY */}
           {step === 'identify' && (
             <form onSubmit={handleIdentifySubmit} className="mt-6 space-y-4">
               <div>
@@ -442,8 +731,8 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                     setIdentifier(e.target.value);
                     setError('');
                   }}
-                  placeholder="Ej: loliverv11@gmail.com o tu DNI"
-                  className="mt-1.5 w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#B6C2CF] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B]"
+                  placeholder="Ej: usuario@consultora.pe o tu DNI"
+                  className="mt-1.5 w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#B6C2CF] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B] min-h-[46px]"
                 />
               </div>
 
@@ -455,49 +744,52 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
 
               <button
                 type="submit"
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] px-5 py-3 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[46px]"
+                disabled={busy}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] px-5 py-3 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[48px] disabled:opacity-60"
               >
-                <KeyRound className="h-4 w-4" />
-                Continuar con código OTP
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                {busy ? 'Verificando…' : 'Continuar'}
               </button>
 
-              {APP_CONFIG.enableMocks && (
-                <div className="rounded-md bg-[#F4F5F7] dark:bg-[#1D2125] border border-[#DFE1E6] dark:border-[#38414A] px-3 py-2.5 text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] space-y-1">
+              {isDevQuickAllowed && (
+                <div className="rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125] border border-[#DFE1E6] dark:border-[#38414A] px-3 py-2.5 text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] space-y-1">
+                  <p className="font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                    Accesos rápidos (solo entorno DEV):
+                  </p>
                   <p>
-                    Backoffice SaaS:{' '}
+                    Super Admin 2FA:{' '}
                     <button
                       type="button"
                       onClick={() => setIdentifier(PLATFORM_OWNER_EMAIL)}
                       className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
                     >
                       {PLATFORM_OWNER_EMAIL}
-                    </button>{' '}
-                    · OTP <span className="font-mono font-semibold">{PLATFORM_OWNER_OTP}</span>
+                    </button>
                   </p>
                   <p>
-                    Gerente / Maestro:{' '}
+                    Admin Maestro:{' '}
                     <button
                       type="button"
                       onClick={() => setIdentifier(activeTenant.managerEmail)}
                       className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
                     >
                       {activeTenant.managerEmail}
-                    </button>{' '}
-                    · OTP <span className="font-mono font-semibold">{MASTER_ADMIN_OTP}</span>
+                    </button>
                   </p>
+                  {activeTenant.hrEmail && (
+                    <p>
+                      RR.HH.:{' '}
+                      <button
+                        type="button"
+                        onClick={() => setIdentifier(activeTenant.hrEmail)}
+                        className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
+                      >
+                        {activeTenant.hrEmail}
+                      </button>
+                    </p>
+                  )}
                   <p>
-                    RR.HH.:{' '}
-                    <button
-                      type="button"
-                      onClick={() => setIdentifier(activeTenant.hrEmail)}
-                      className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
-                    >
-                      {activeTenant.hrEmail}
-                    </button>{' '}
-                    · OTP <span className="font-mono font-semibold">{HR_DEMO_OTP}</span>
-                  </p>
-                  <p>
-                    Líder 1 / 2:{' '}
+                    Líderes:{' '}
                     <button
                       type="button"
                       onClick={() => setIdentifier(LEADER_DEMO_EMAIL)}
@@ -505,15 +797,14 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                     >
                       {LEADER_DEMO_EMAIL}
                     </button>{' '}
-                    <span className="font-mono">({LEADER_DEMO_OTP})</span> ·{' '}
+                    ·{' '}
                     <button
                       type="button"
                       onClick={() => setIdentifier(LEADER2_DEMO_EMAIL)}
                       className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
                     >
                       {LEADER2_DEMO_EMAIL}
-                    </button>{' '}
-                    <span className="font-mono">({LEADER2_DEMO_OTP})</span>
+                    </button>
                   </p>
                   {directory.length > 0 && (
                     <p>
@@ -548,7 +839,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                 type="button"
                 disabled={signingInGoogle}
                 onClick={onGoogleSignIn}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#1D2125] px-4 py-2.5 text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition min-h-[44px] disabled:opacity-50"
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#1D2125] px-4 py-2.5 text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition min-h-[46px] disabled:opacity-50"
               >
                 {signingInGoogle ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -560,7 +851,247 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
             </form>
           )}
 
-          {step === 'channel' && matchedEmployee && (
+          {/* STEP 2A: PLATFORM OWNER 2FA — FACTOR 1 (PRIVATE MASTER KEY + ONE-TIME BOOTSTRAP) */}
+          {step === 'owner_key' && (
+            <div className="mt-6 space-y-4">
+              <button
+                type="button"
+                onClick={resetToStart}
+                className="inline-flex items-center gap-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Volver
+              </button>
+
+              {loadingOwnerStatus ? (
+                <div className="py-8 flex items-center justify-center gap-2 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#0052CC] dark:text-[#579DFF]" />
+                  Verificando configuración de llave maestra…
+                </div>
+              ) : ownerStatus && !ownerStatus.configured && !bootstrappedKey ? (
+                <div className="space-y-4">
+                  <div className="rounded-lg border border-[#0052CC]/30 dark:border-[#579DFF]/40 bg-[#F4F5F7] dark:bg-[#1D2125] p-4 space-y-2">
+                    <p className="text-xs font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                      Inicialización única de Llave Privada Maestra
+                    </p>
+                    <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
+                      Este entorno aún no tiene configurada la variable{' '}
+                      <span className="font-mono text-[#172B4D] dark:text-[#B6C2CF]">
+                        PLATFORM_OWNER_MASTER_KEY
+                      </span>
+                      . Genera tu llave criptográfica de 256 bits una sola vez, guárdala en tu gestor de contraseñas (1Password / Bitwarden) y pégala en Render Secrets.
+                    </p>
+                  </div>
+
+                  {error && (
+                    <div className="rounded-md border border-[#DE350B]/40 bg-[#DE350B]/5 px-3 py-2 text-xs text-[#DE350B] dark:text-[#F87168]">
+                      {error}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleBootstrapOwnerKey}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] min-h-[48px] disabled:opacity-60"
+                  >
+                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
+                    Generar llave privada maestra (256-bit)
+                  </button>
+
+                  {isDevQuickAllowed && (
+                    <button
+                      type="button"
+                      onClick={handleDevOwnerQuickBypass}
+                      className="w-full text-center text-xs text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#0052CC] dark:hover:text-[#579DFF] py-1"
+                    >
+                      Saltar 2FA (solo acceso rápido en DEV)
+                    </button>
+                  )}
+                </div>
+              ) : bootstrappedKey ? (
+                <div className="space-y-4">
+                  <div className="rounded-lg border border-[#FF991F]/50 bg-[#FF991F]/5 dark:bg-[#F5CD47]/10 p-4 space-y-2.5">
+                    <p className="text-xs font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                      Guarda tu llave privada ahora (no volverá a mostrarse)
+                    </p>
+                    <p className="font-mono text-[11px] break-all rounded-md bg-[#FFFFFF] dark:bg-[#1D2125] border border-[#DFE1E6] dark:border-[#38414A] p-2.5 text-[#172B4D] dark:text-[#B6C2CF] select-all">
+                      {bootstrappedKey.privateKey}
+                    </p>
+                    <p className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
+                      El servidor solo almacena su hash <span className="font-mono">scrypt</span>. Para que persista entre reinicios en QA/Producción, guárdala en 1Password/Bitwarden y configúrala en Render como{' '}
+                      <span className="font-mono text-[#172B4D] dark:text-[#B6C2CF]">
+                        PLATFORM_OWNER_MASTER_KEY
+                      </span>
+                      .
+                    </p>
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleCopyBootstrappedKey}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] min-h-[40px]"
+                      >
+                        {copiedKey ? <Check className="h-3.5 w-3.5 text-[#00875A]" /> : <Copy className="h-3.5 w-3.5" />}
+                        {copiedKey ? 'Copiada' : 'Copiar llave'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadOwnerKeyFile}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] min-h-[40px]"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Descargar .key
+                      </button>
+                    </div>
+                  </div>
+
+                  {error && (
+                    <div className="rounded-md border border-[#DE350B]/40 bg-[#DE350B]/5 px-3 py-2 text-xs text-[#DE350B] dark:text-[#F87168]">
+                      {error}
+                    </div>
+                  )}
+
+                  <form onSubmit={handleOwnerKeySubmit}>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] min-h-[48px] disabled:opacity-60"
+                    >
+                      {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+                      Ya la guardé · Enviar OTP (Paso 2/2)
+                    </button>
+                  </form>
+                </div>
+              ) : (
+                <form onSubmit={handleOwnerKeySubmit} className="space-y-4">
+                  <div>
+                    <p className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                      Factor 1 de 2: Llave Privada Maestra
+                    </p>
+                    <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
+                      Ingresa tu token privado ({PLATFORM_OWNER_EMAIL}). Al validarlo enviaremos el código OTP de 6 dígitos.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="owner-private-key"
+                      className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
+                    >
+                      Llave privada maestra
+                    </label>
+                    <input
+                      id="owner-private-key"
+                      type="password"
+                      autoComplete="off"
+                      required
+                      autoFocus
+                      value={ownerPrivateKeyInput}
+                      onChange={(e) => {
+                        setOwnerPrivateKeyInput(e.target.value);
+                        setError('');
+                      }}
+                      placeholder="pc_pk_..."
+                      className="mt-1.5 w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3.5 py-2.5 font-mono text-xs text-[#172B4D] dark:text-[#B6C2CF] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B] min-h-[46px]"
+                    />
+                  </div>
+
+                  {error && (
+                    <div className="rounded-md border border-[#DE350B]/40 bg-[#DE350B]/5 px-3 py-2 text-xs text-[#DE350B] dark:text-[#F87168]">
+                      {error}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={busy || ownerPrivateKeyInput.trim().length < 16}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] min-h-[48px] disabled:opacity-50"
+                  >
+                    {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
+                    Validar llave y enviar OTP
+                  </button>
+
+                  {isDevQuickAllowed && (
+                    <button
+                      type="button"
+                      onClick={handleDevOwnerQuickBypass}
+                      className="w-full text-center text-xs text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#0052CC] dark:hover:text-[#579DFF] py-1"
+                    >
+                      Saltar 2FA (solo acceso rápido en DEV)
+                    </button>
+                  )}
+                </form>
+              )}
+            </div>
+          )}
+
+          {/* STEP 2B: PLATFORM OWNER 2FA — FACTOR 2 (OTP) */}
+          {step === 'owner_otp' && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleVerifyOwnerOtp(otpInput);
+              }}
+              className="mt-6 space-y-4"
+            >
+              <button
+                type="button"
+                onClick={resetToStart}
+                className="inline-flex items-center gap-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Cancelar
+              </button>
+
+              <div>
+                <p className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                  Factor 2 de 2: Código OTP
+                </p>
+                <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
+                  {otpDeliveryMode === 'dev_preview'
+                    ? `Entorno DEV: usa el código de 6 dígitos del aviso superior (${maskedDestination}).`
+                    : `Enviamos un código único de 6 dígitos a ${maskedDestination}.`}
+                </p>
+              </div>
+
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                autoFocus
+                value={otpInput}
+                onChange={(e) => {
+                  const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+                  setOtpInput(digits);
+                  setError('');
+                  if (digits.length === 6) {
+                    void handleVerifyOwnerOtp(digits);
+                  }
+                }}
+                placeholder="000000"
+                className="w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-4 py-3 text-center font-mono text-2xl font-semibold tracking-[0.35em] tabular-nums text-[#172B4D] dark:text-[#B6C2CF] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B]"
+              />
+
+              {error && (
+                <div className="rounded-md border border-[#DE350B]/40 bg-[#DE350B]/5 dark:bg-[#F87168]/10 px-3 py-2 text-xs text-[#DE350B] dark:text-[#F87168]">
+                  {error}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy || otpInput.length < 6}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] disabled:opacity-50 min-h-[48px]"
+              >
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+                Verificar 2FA e ingresar
+              </button>
+            </form>
+          )}
+
+          {/* STEP 2C: VERIFICATION METHOD (FACE ID / PASSKEY QUICK ACCESS OR OTP) */}
+          {step === 'channel' && pendingUser && (
             <div className="mt-6 space-y-4">
               <button
                 type="button"
@@ -573,56 +1104,92 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
 
               <div>
                 <p className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                  Hola, {matchedEmployee.fullName.split(' ')[0]}
+                  Hola, {pendingUser.displayName.split(' ')[0]}
                 </p>
                 <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
-                  {!matchedEmployee.onboarded
-                    ? 'Es tu primer ingreso. Elige dónde deseas recibir tu código OTP de verificación:'
-                    : 'Elige dónde recibir tu código OTP de acceso:'}
+                  {trustedDeviceForPending && passkeyAvailable
+                    ? 'Reconocimos tu dispositivo confiable. Desbloquea con Face ID / Huella o usa un código OTP.'
+                    : pendingUser.employee && !pendingUser.employee.onboarded
+                      ? 'Es tu primer ingreso. Recibe tu código OTP de verificación:'
+                      : 'Elige cómo validar tu acceso:'}
                 </p>
               </div>
 
+              {error && (
+                <div className="rounded-md border border-[#DE350B]/40 bg-[#DE350B]/5 dark:bg-[#F87168]/10 px-3 py-2 text-xs text-[#DE350B] dark:text-[#F87168]">
+                  {error}
+                </div>
+              )}
+
               <div className="space-y-2.5">
+                {trustedDeviceForPending && passkeyAvailable && (
+                  <button
+                    type="button"
+                    disabled={verifyingPasskey || busy}
+                    onClick={handlePasskeyQuickLogin}
+                    className="w-full flex items-center gap-3 rounded-xl border border-[#0052CC] dark:border-[#579DFF] bg-[#0052CC] dark:bg-[#579DFF] p-3.5 text-left text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[56px] disabled:opacity-60"
+                  >
+                    {verifyingPasskey ? (
+                      <Loader2 className="h-5 w-5 animate-spin shrink-0" />
+                    ) : (
+                      <Fingerprint className="h-5 w-5 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold">
+                        Ingresar con Face ID / Huella
+                      </p>
+                      <p className="text-xs opacity-85 truncate">
+                        {trustedDeviceForPending.deviceLabel} · Desbloqueo nativo
+                      </p>
+                    </div>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => handleChooseChannel('email')}
-                  className="w-full flex items-center gap-3 rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7]/60 dark:bg-[#1D2125] p-3.5 text-left hover:border-[#0052CC] dark:hover:border-[#579DFF] transition"
+                  disabled={busy || verifyingPasskey}
+                  onClick={() => void dispatchServerOtpForUser(pendingUser, 'email')}
+                  className="w-full flex items-center gap-3 rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7]/60 dark:bg-[#1D2125] p-3.5 text-left hover:border-[#0052CC] dark:hover:border-[#579DFF] transition min-h-[54px] disabled:opacity-60"
                 >
                   <Mail className="h-5 w-5 text-[#0052CC] dark:text-[#579DFF] shrink-0" />
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                      Correo electrónico
+                      Código OTP al correo
                     </p>
                     <p className="text-xs font-mono text-[#5E6C84] dark:text-[#8C9BAB] truncate">
-                      {maskEmail(matchedEmployee.email)}
+                      {maskEmail(pendingUser.email)}
                     </p>
                   </div>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => handleChooseChannel('sms')}
-                  className="w-full flex items-center gap-3 rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7]/60 dark:bg-[#1D2125] p-3.5 text-left hover:border-[#0052CC] dark:hover:border-[#579DFF] transition"
-                >
-                  <Smartphone className="h-5 w-5 text-[#0052CC] dark:text-[#579DFF] shrink-0" />
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                      SMS / Teléfono registrado
-                    </p>
-                    <p className="text-xs font-mono text-[#5E6C84] dark:text-[#8C9BAB] truncate">
-                      {maskPhone(matchedEmployee.phone)}
-                    </p>
-                  </div>
-                </button>
+                {pendingUser.phone && (
+                  <button
+                    type="button"
+                    disabled={busy || verifyingPasskey}
+                    onClick={() => void dispatchServerOtpForUser(pendingUser, 'sms')}
+                    className="w-full flex items-center gap-3 rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7]/60 dark:bg-[#1D2125] p-3.5 text-left hover:border-[#0052CC] dark:hover:border-[#579DFF] transition min-h-[54px] disabled:opacity-60"
+                  >
+                    <Smartphone className="h-5 w-5 text-[#0052CC] dark:text-[#579DFF] shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF]">
+                        Código OTP (respaldo teléfono)
+                      </p>
+                      <p className="text-xs font-mono text-[#5E6C84] dark:text-[#8C9BAB] truncate">
+                        {maskPhone(pendingUser.phone)}
+                      </p>
+                    </div>
+                  </button>
+                )}
               </div>
             </div>
           )}
 
-          {step === 'otp' && (
+          {/* STEP 3: SERVER-VERIFIED LOGIN OTP */}
+          {step === 'otp' && pendingUser && (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                verifyOtp(otpInput);
+                void handleVerifyLoginOtp(otpInput);
               }}
               className="mt-6 space-y-4"
             >
@@ -637,28 +1204,20 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
 
               <div>
                 <p className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                  {flowRole === 'owner'
-                    ? 'Verificación Dueño de Plataforma SaaS'
-                    : flowRole === 'master'
-                      ? 'Verificación Gerente de Servicio'
-                      : flowRole === 'hr'
-                        ? 'Verificación Recursos Humanos'
-                        : flowRole === 'leader1' || flowRole === 'leader2'
-                          ? 'Verificación Líder Técnico'
-                          : 'Ingresa tu código OTP'}
+                  {pendingUser.role === 'master'
+                    ? 'Verificación Admin Maestro'
+                    : pendingUser.role === 'hr' || pendingUser.role === 'staff_hr'
+                      ? 'Verificación Recursos Humanos'
+                      : pendingUser.role === 'leader1' ||
+                          pendingUser.role === 'leader2' ||
+                          pendingUser.role === 'staff_leader'
+                        ? 'Verificación Líder / PM'
+                        : 'Ingresa tu código OTP'}
                 </p>
                 <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
-                  {flowRole === 'owner'
-                    ? `Cuenta ${PLATFORM_OWNER_EMAIL} · Usa el código simulado ${PLATFORM_OWNER_OTP}.`
-                    : flowRole === 'master'
-                      ? `Cuenta ${activeTenant.managerEmail} · Usa el código simulado ${MASTER_ADMIN_OTP}.`
-                      : flowRole === 'hr'
-                        ? `Cuenta ${activeTenant.hrEmail} · Usa el código simulado ${HR_DEMO_OTP}.`
-                        : flowRole === 'leader1'
-                          ? `Cuenta ${LEADER_DEMO_EMAIL} · Usa el código simulado ${LEADER_DEMO_OTP}.`
-                          : flowRole === 'leader2'
-                            ? `Cuenta ${LEADER2_DEMO_EMAIL} · Usa el código simulado ${LEADER2_DEMO_OTP}.`
-                            : `Enviado por ${channel === 'email' ? 'correo electrónico' : 'SMS'} (notificación demo superior).`}
+                  {otpDeliveryMode === 'dev_preview'
+                    ? `Entorno DEV: usa el código mostrado en el aviso superior (${maskedDestination}).`
+                    : `Enviamos un código de 6 dígitos a ${maskedDestination} (${channel === 'sms' ? 'respaldo correo' : 'correo corporativo'}).`}
                 </p>
               </div>
 
@@ -669,7 +1228,14 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                 maxLength={6}
                 autoFocus
                 value={otpInput}
-                onChange={(e) => handleOtpInputChange(e.target.value)}
+                onChange={(e) => {
+                  const digits = e.target.value.replace(/\D/g, '').slice(0, 6);
+                  setOtpInput(digits);
+                  setError('');
+                  if (digits.length === 6) {
+                    void handleVerifyLoginOtp(digits);
+                  }
+                }}
                 placeholder="000000"
                 className="w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-4 py-3 text-center font-mono text-2xl font-semibold tracking-[0.35em] tabular-nums text-[#172B4D] dark:text-[#B6C2CF] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B]"
               />
@@ -682,9 +1248,10 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
 
               <button
                 type="submit"
-                disabled={otpInput.length < 6}
-                className="w-full rounded-lg bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] disabled:opacity-50 min-h-[46px]"
+                disabled={busy || otpInput.length < 6}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] disabled:opacity-50 min-h-[48px]"
               >
+                {busy && <Loader2 className="h-4 w-4 animate-spin" />}
                 Verificar e ingresar
               </button>
             </form>

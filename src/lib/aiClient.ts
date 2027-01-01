@@ -1,8 +1,11 @@
 import type {
   AiEngineSource,
   ExecutiveSummaryResponse,
+  ParsedDailyActivitiesData,
   ParsedJustificationData,
+  ParsedLeaveRequestData,
   TeamSummaryResponse,
+  VoiceParseKind,
 } from '../types';
 
 export async function parseJustificationWithAI(text: string): Promise<{
@@ -19,6 +22,38 @@ export async function parseJustificationWithAI(text: string): Promise<{
   if (!response.ok) {
     const errPayload = await response.json().catch(() => ({}));
     throw new Error(errPayload.error || 'No se pudo procesar la justificación.');
+  }
+  return response.json();
+}
+
+export async function parseVoiceWithAI<K extends VoiceParseKind>(payload: {
+  kind: K;
+  audioBase64?: string;
+  mimeType?: string;
+  transcriptText?: string;
+  context?: {
+    standardDailyHours?: number;
+    activityCatalog?: string[];
+  };
+}): Promise<{
+  transcript: string;
+  data: K extends 'daily_activities'
+    ? ParsedDailyActivitiesData
+    : K extends 'leave_request'
+      ? ParsedLeaveRequestData
+      : ParsedJustificationData;
+  source: AiEngineSource;
+  note?: string;
+}> {
+  const response = await fetch('/api/ai/voice-parse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const errPayload = await response.json().catch(() => ({}));
+    throw new Error(errPayload.error || 'No se pudo procesar el dictado por voz.');
   }
   return response.json();
 }
@@ -60,3 +95,4 @@ export async function fetchExecutiveSummaryWithAI(payload: {
   }
   return response.json();
 }
+

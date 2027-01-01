@@ -1,0 +1,91 @@
+name: Deploy QA (release/* branches)
+
+on:
+  push:
+    branches:
+      - 'release/**'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch or commit SHA to deploy to QA'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-qa
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate QA Release Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Build QA bundle
+        env:
+          VITE_APP_ENV: qa
+          VITE_SUBDOMAIN_SUFFIX: -qa
+        run: npm run build
+
+  deploy-qa:
+    name: Promote Commit to Render QA
+    needs: validate
+    runs-on: ubuntu-latest
+    environment:
+      name: qa
+      url: ${{ vars.QA_BASE_URL || 'https://pulsecheck-qa.onrender.com' }}
+    steps:
+      - name: Resolve target commit SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Trigger Render QA Deploy for exact commit SHA
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_QA_SERVICE_ID: ${{ secrets.RENDER_QA_SERVICE_ID }}
+          RENDER_QA_DEPLOY_HOOK_URL: ${{ secrets.RENDER_QA_DEPLOY_HOOK_URL }}
+        run: |
+          TARGET_SHA="$(git rev-parse HEAD)"
+          echo "Deploying commit ${TARGET_SHA} from ${GITHUB_REF_NAME} to Render QA..."
+
+          if [ -n "$RENDER_API_KEY" ] && [ -n "$RENDER_QA_SERVICE_ID" ]; then
+            curl --fail-with-body -sS -X POST \
+              "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}/deploys" \
+              -H "Authorization: Bearer ${RENDER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "{\"commitId\":\"${TARGET_SHA}\"}"
+          elif [ -n "$RENDER_QA_DEPLOY_HOOK_URL" ]; then
+            curl --fail-with-body -sS -X POST "${RENDER_QA_DEPLOY_HOOK_URL}&ref=${TARGET_SHA}"
+          else
+            echo "ERROR: Configure RENDER_API_KEY + RENDER_QA_SERVICE_ID (or RENDER_QA_DEPLOY_HOOK_URL) in GitHub Secrets."
+            exit 1
+          fi
+
+      - name: Verify QA health endpoint (optional when QA_BASE_URL is configured)
+        if: vars.QA_BASE_URL != ''
+        env:
+          QA_BASE_URL: ${{ vars.QA_BASE_URL }}
+        run: |
+          echo "Waiting for Render QA rollout..."
+          sleep 20
+          curl --fail -sS "${QA_BASE_URL%/}/api/health"

@@ -1,0 +1,130 @@
+name: CI & Ephemeral DEV Preview (PR -> main)
+
+on:
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Typecheck & Production Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Build production bundle
+        env:
+          VITE_APP_ENV: development
+        run: npm run build
+
+  ephemeral-dev-preview:
+    name: Trigger Ephemeral DEV Preview (label "preview")
+    needs: validate
+    if: contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ubuntu-latest
+    environment:
+      name: dev-preview
+    steps:
+      - name: Trigger or check Render PR Preview
+        id: render_preview
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_DEV_SERVICE_ID: ${{ secrets.RENDER_DEV_SERVICE_ID }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ -z "$RENDER_API_KEY" ] || [ -z "$RENDER_DEV_SERVICE_ID" ]; then
+            echo "status=missing_secrets" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Trigger a Render deploy/preview check for this PR commit via Render API
+          # Note: Enable Pull Request Previews (Manual) on pulsecheck-dev in Render Dashboard
+          HTTP_CODE=$(curl -sS -o /tmp/render_preview_resp.json -w "%{http_code}" \
+            -X POST "https://api.render.com/v1/services/${RENDER_DEV_SERVICE_ID}/deploys" \
+            -H "Authorization: Bearer ${RENDER_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -d "{\"commitId\":\"${PR_SHA}\"}")
+
+          echo "Render API HTTP status: ${HTTP_CODE}"
+          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+            echo "status=triggered" >> "$GITHUB_OUTPUT"
+          else
+            cat /tmp/render_preview_resp.json
+            echo "status=error" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Comment Preview Info on Pull Request
+        uses: actions/github-script@v7
+        env:
+          PREVIEW_STATUS: ${{ steps.render_preview.outputs.status }}
+          RENDER_DEV_PREVIEW_PREFIX: ${{ vars.RENDER_DEV_PREVIEW_PREFIX || 'pulsecheck-dev-pr' }}
+        with:
+          script: |
+            const prNumber = context.issue.number;
+            const shaShort = context.payload.pull_request.head.sha.slice(0, 7);
+            const status = process.env.PREVIEW_STATUS || '';
+            const baseHost = (process.env.RENDER_DEV_PREVIEW_PREFIX || 'pulsecheck-dev-pr').replace(/[^a-z0-9-]/gi, '');
+            const previewUrl = `https://${baseHost}-${prNumber}.onrender.com`;
+
+            const body = status === 'missing_secrets'
+              ? [
+                  `### Entorno Efimero DEV (PR #${prNumber})`,
+                  `CI paso correctamente en \`${shaShort}\`, pero faltan los secretos \`RENDER_API_KEY\` y \`RENDER_DEV_SERVICE_ID\` en GitHub Settings -> Secrets.`,
+                  `Consulta \`docs/QA_AND_RELEASE_GUIDE.md\` para completar la conexion con Render.`
+                ].join('\n\n')
+              : [
+                  `### Entorno Efimero DEV actualizado (PR #${prNumber})`,
+                  `- **Commit:** \`${shaShort}\``,
+                  `- **Base de datos:** Firebase DEV (\`pulsecheck-dev\`)`,
+                  `- **URL Preview:** ${previewUrl}`,
+                  `- **Probar consultora aislada:** ${previewUrl}/?tenant=idm`,
+                  `- **Health check:** ${previewUrl}/api/health`,
+                  `_Nota: El entorno efimero se destruye automaticamente al cerrar o fusionar este PR (o tras 3 dias de inactividad)._`
+                ].join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+            });
+            const marker = 'Entorno Efimero DEV';
+            const existing = comments.find((c) => c.user?.type === 'Bot' && c.body?.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNumber,
+                body,
+              });
+            }

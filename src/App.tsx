@@ -14,14 +14,17 @@ import {
 } from 'lucide-react';
 import { AccessScreen } from './components/AccessScreen';
 import { AdminView } from './components/AdminView';
-import { BiometricModal } from './components/BiometricModal';
+import { BiometricModal, type CheckInVerificationMeta } from './components/BiometricModal';
 import { CollaboratorView } from './components/CollaboratorView';
+import type { CollaboratorTemplatePatch } from './components/EmployeeDirectorySection';
 import { JustificationModal } from './components/JustificationModal';
 import { LeaderView } from './components/LeaderView';
+import { LeaveRequestModal } from './components/LeaveRequestModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { OnboardingModal } from './components/OnboardingModal';
 import { PlatformBackofficeView, type NewConsultoraInput } from './components/PlatformBackofficeView';
 import { PublicLandingView, type NewLeadInput } from './components/PublicLandingView';
+import { ShiftCloseModal, type ShiftCloseConfirmPayload } from './components/ShiftCloseModal';
 import { TenantNotFoundView } from './components/TenantNotFoundView';
 import type { NewPaymentInput } from './components/BackofficePaymentsTab';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -32,6 +35,7 @@ import {
   type ApproverContext,
 } from './lib/approvals';
 import type { ParsedEmployeeInput } from './lib/excelImport';
+import { clearTrustedDevice, getTrustedDevice } from './lib/deviceAuth';
 import { auth, googleProvider, isQuotaError, testConnection } from './lib/firebase';
 import {
   checkDemoSeeded,
@@ -82,6 +86,11 @@ import {
   type TenantWorkspace,
 } from './lib/tenantSeed';
 import {
+  formatHoursEs,
+  getEffectiveReportConfig,
+  resolveCollaboratorProfile,
+} from './lib/timesheetEngine';
+import {
   ADMIN_EMAILS,
   type AdjustmentRequest,
   type AiEngineSource,
@@ -92,6 +101,8 @@ import {
   type EmployeeRecord,
   type JustificationCategory,
   type LeadStatus,
+  type LeaveRequest,
+  type LeaveType,
   type OtpSession,
   type PaymentStatus,
   type PreferredVerification,
@@ -102,6 +113,9 @@ import {
   type TeamMember,
   type TenantLead,
   type TenantPayment,
+  type TenantReportConfig,
+  type TenantStaffAccount,
+  type TenantStaffRole,
   type TenantStatus,
   type ToastMessage,
   type UserRole,
@@ -175,7 +189,9 @@ function normalizeTenant(raw: Partial<ConsultoraTenant>): ConsultoraTenant {
     managerPhoneEnc: raw.managerPhoneEnc,
     managerEmailMasked: raw.managerEmailMasked,
     managerPhoneMasked: raw.managerPhoneMasked,
-    hrEmail: raw.hrEmail || 'rrhh@consultora.pe',
+    hrEmail: typeof raw.hrEmail === 'string' ? raw.hrEmail : '',
+    staffAccounts: Array.isArray(raw.staffAccounts) ? raw.staffAccounts : [],
+    reportConfig: raw.reportConfig,
     createdAtIso: createdIso,
   };
 }
@@ -245,6 +261,45 @@ function loadSaasWorkspaces(tenants: ConsultoraTenant[]): Record<string, TenantW
   for (const t of tenants) {
     if (!map[t.id]) {
       map[t.id] = buildWorkspaceForTenant(t);
+    } else if (!Array.isArray(map[t.id].leaves)) {
+      // Seamless upgrade of existing localStorage workspaces created before leaves & monthly timesheets
+      const fresh = buildWorkspaceForTenant(t);
+      const existingWs = map[t.id];
+      const existingAttIds = new Set(existingWs.attendance.map((a) => a.id));
+      const seededMonthlyAttendance = fresh.attendance.filter((a) => !existingAttIds.has(a.id));
+      const freshMemByAnon = new Map(fresh.members.map((m) => [m.anonymizedId, m]));
+      const freshEmpByAnon = new Map(fresh.directory.map((e) => [e.anonymizedId, e]));
+      map[t.id] = {
+        ...existingWs,
+        members: existingWs.members.map((m) => {
+          const fm = freshMemByAnon.get(m.anonymizedId);
+          return fm
+            ? {
+                ...m,
+                chapter: m.chapter || fm.chapter,
+                chapterLead: m.chapterLead || fm.chapterLead,
+                squad: m.squad || fm.squad,
+                standardDailyHours: m.standardDailyHours || fm.standardDailyHours,
+                defaultActivities: m.defaultActivities || fm.defaultActivities,
+              }
+            : m;
+        }),
+        directory: existingWs.directory.map((e) => {
+          const fe = freshEmpByAnon.get(e.anonymizedId);
+          return fe
+            ? {
+                ...e,
+                chapter: e.chapter || fe.chapter,
+                chapterLead: e.chapterLead || fe.chapterLead,
+                squad: e.squad || fe.squad,
+                standardDailyHours: e.standardDailyHours || fe.standardDailyHours,
+                defaultActivities: e.defaultActivities || fe.defaultActivities,
+              }
+            : e;
+        }),
+        attendance: [...existingWs.attendance, ...seededMonthlyAttendance],
+        leaves: fresh.leaves,
+      };
     }
   }
   return map;
@@ -313,6 +368,8 @@ export default function App() {
       return null;
     }
   });
+  // Ephemeral server-issued 2FA token for Platform Owner (held strictly in memory, never in localStorage)
+  const [ownerAuthToken, setOwnerAuthToken] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState('');
 
@@ -357,6 +414,10 @@ export default function App() {
   }>({ open: false, action: 'check_in' });
 
   const [showJustificationModal, setShowJustificationModal] = useState(false);
+  const [showLeaveModal, setShowLeaveModal] = useState(false);
+  const [showShiftCloseModal, setShowShiftCloseModal] = useState(false);
+  const [pendingCheckoutDraft, setPendingCheckoutDraft] = useState<ShiftCloseConfirmPayload | null>(null);
+  const [trustedDeviceVersion, setTrustedDeviceVersion] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const usingFirestore = Boolean(user);
@@ -434,8 +495,10 @@ export default function App() {
   const teamMembers = usingFirestore && activeTenant.id === 'idm_technology' ? fsMembers : activeWorkspace.members;
   const attendance = usingFirestore && activeTenant.id === 'idm_technology' ? fsAttendance : activeWorkspace.attendance;
   const adjustments = usingFirestore && activeTenant.id === 'idm_technology' ? fsAdjustments : activeWorkspace.adjustments;
+  const leaves = activeWorkspace.leaves || [];
   const sites = usingFirestore && activeTenant.id === 'idm_technology' ? fsSites : activeWorkspace.sites;
   const auditLogs = usingFirestore && activeTenant.id === 'idm_technology' ? fsAuditLogs : activeWorkspace.auditLogs;
+  const effectiveReportConfig = useMemo(() => getEffectiveReportConfig(activeTenant), [activeTenant]);
 
   // Count only consultants (HR and Service Manager seats are accounted separately)
   const consultantCounts = useMemo(() => {
@@ -641,15 +704,59 @@ export default function App() {
 
   const activeAttendanceRecord = openAttendanceRecords[0] || null;
 
+  const currentEmployeeRecord = useMemo(() => {
+    if (!currentMember) return undefined;
+    return effectiveDirectory.find((e) => e.anonymizedId === currentMember.anonymizedId);
+  }, [currentMember, effectiveDirectory]);
+
   const pendingCount = useMemo(
-    () => adjustments.filter((a) => a.status === 'pendiente').length,
-    [adjustments]
+    () =>
+      adjustments.filter((a) => a.status === 'pendiente').length +
+      leaves.filter((l) => l.status === 'pendiente').length,
+    [adjustments, leaves]
   );
 
   const activeEmployeeForOnboarding = useMemo(() => {
     if (!otpSession?.needsOnboarding || !otpSession.employeeId) return null;
     return effectiveDirectory.find((e) => e.id === otpSession.employeeId) || null;
   }, [otpSession, effectiveDirectory]);
+
+  const currentUserKey = useMemo(() => {
+    const raw =
+      user?.email ||
+      otpSession?.email ||
+      currentMember?.anonymizedId ||
+      user?.uid ||
+      '';
+    return raw.trim().toLowerCase();
+  }, [user, otpSession, currentMember]);
+
+  const currentUserPreferredVerification = useMemo<PreferredVerification | undefined>(() => {
+    if (otpSession?.employeeId) {
+      const emp = effectiveDirectory.find((e) => e.id === otpSession.employeeId);
+      if (emp?.preferredVerification) return emp.preferredVerification;
+    }
+    if (currentUserKey) {
+      const emp = effectiveDirectory.find(
+        (e) => e.email.trim().toLowerCase() === currentUserKey
+      );
+      if (emp?.preferredVerification) return emp.preferredVerification;
+    }
+    return undefined;
+  }, [otpSession, effectiveDirectory, currentUserKey]);
+
+  const currentTrustedDevice = useMemo(() => {
+    void trustedDeviceVersion;
+    if (!currentUserKey) return null;
+    return getTrustedDevice(activeTenant.id, currentUserKey);
+  }, [activeTenant.id, currentUserKey, trustedDeviceVersion]);
+
+  const handleUnlinkTrustedDevice = useCallback(() => {
+    if (!currentUserKey) return;
+    clearTrustedDevice(activeTenant.id, currentUserKey);
+    setTrustedDeviceVersion((v) => v + 1);
+    pushToast('info', 'Dispositivo confiable desvinculado para tu cuenta.');
+  }, [activeTenant.id, currentUserKey, pushToast]);
 
   const tenantDefaultSiteOptions = useMemo(
     () => [
@@ -685,7 +792,7 @@ export default function App() {
     }
   };
 
-  const handleOtpAuthenticated = async (session: OtpSession) => {
+  const handleOtpAuthenticated = async (session: OtpSession, ownerToken?: string) => {
     if (user && user.email?.toLowerCase() !== session.email.toLowerCase()) {
       try {
         await signOut(auth);
@@ -697,13 +804,14 @@ export default function App() {
     if (session.tenantId && tenants.some((t) => t.id === session.tenantId)) {
       setActiveTenantId(session.tenantId);
     }
+    setOwnerAuthToken(session.isPlatformOwner && ownerToken ? ownerToken : null);
     setOtpSession(session);
     if (session.isPlatformOwner) {
       setRole('backoffice');
-      pushToast('success', 'Bienvenido al Backoffice SaaS maestro.');
+      pushToast('success', 'Bienvenido al Backoffice SaaS maestro (2FA verificado).');
     } else if (session.isMasterAdmin) {
-      setRole('lider');
-      pushToast('success', `Bienvenido, Gerente de Servicio (${activeTenant.name}).`);
+      setRole('admin');
+      pushToast('success', `Bienvenido, Admin Maestro (${activeTenant.name}).`);
     } else if (session.isAdmin) {
       setRole('admin');
       pushToast('success', `Bienvenido, Recursos Humanos (${activeTenant.name}).`);
@@ -765,6 +873,13 @@ export default function App() {
 
   const handleSignOut = async () => {
     try {
+      if (ownerAuthToken) {
+        await fetch('/api/auth/owner/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ownerAuthToken}` },
+        }).catch(() => {});
+      }
+      setOwnerAuthToken(null);
       setOtpSession(null);
       setRole('colaborador');
       setFirestoreBannerError('');
@@ -818,8 +933,9 @@ export default function App() {
   };
 
   const handleBiometricConfirm = useCallback(
-    async (usedMethod: ValidationMethod): Promise<string> => {
+    async (usedMethod: ValidationMethod, meta?: CheckInVerificationMeta): Promise<string> => {
       if (!currentMember) throw new Error('Perfil de colaborador no disponible.');
+      const deviceSuffix = meta?.deviceLabel ? ` · ${meta.deviceLabel}` : '';
 
       if (usingFirestore && activeTenant.id === 'idm_technology') {
         if (biometricState.action === 'check_in') {
@@ -831,7 +947,12 @@ export default function App() {
             siteLabel: selectedSiteLabel,
             validationMethod: usedMethod,
           });
-          pushToast('success', `Entrada registrada a las ${res.displayTime}.`);
+          pushToast(
+            'success',
+            meta?.enrolledNow && meta.deviceLabel
+              ? `Dispositivo vinculado (${meta.deviceLabel}) y entrada registrada a las ${res.displayTime}.`
+              : `Entrada registrada a las ${res.displayTime}.`
+          );
           return `¡Buen día! Entrada registrada a las ${res.displayTime}`;
         } else {
           const res = await recordCheckOut({
@@ -839,6 +960,7 @@ export default function App() {
             openRecords: openAttendanceRecords,
             validationMethod: usedMethod,
           });
+          setPendingCheckoutDraft(null);
           pushToast('success', `Salida registrada a las ${res.displayTime}.`);
           return `Salida registrada (${res.displayTime}). ¡A descansar!`;
         }
@@ -887,12 +1009,17 @@ export default function App() {
               action: 'ENTRADA_VERIFICADA',
               validationMethod: usedMethod,
               integrityStatus: 'INTEGRO',
-              detail: `Entrada registrada en ${selectedSiteLabel} (${tenantSubdomainUrl(activeTenant.slug)}).`,
+              detail: `Entrada registrada en ${selectedSiteLabel} (${tenantSubdomainUrl(activeTenant.slug)})${deviceSuffix}.`,
             },
             ...prev.auditLogs,
           ],
         }));
-        pushToast('success', `Entrada registrada a las ${displayTime}.`);
+        pushToast(
+          'success',
+          meta?.enrolledNow && meta.deviceLabel
+            ? `Dispositivo vinculado (${meta.deviceLabel}) y entrada registrada a las ${displayTime}.`
+            : `Entrada registrada a las ${displayTime}.`
+        );
         return `¡Buen día! Entrada registrada a las ${displayTime}`;
       } else {
         const openIds = new Set(openAttendanceRecords.map((r) => r.id));
@@ -900,11 +1027,22 @@ export default function App() {
         const durationSeconds = latest
           ? Math.max(1, Math.floor((now.getTime() - new Date(latest.checkInIso).getTime()) / 1000))
           : 1;
+        const draft = pendingCheckoutDraft;
+        const reportHours = draft ? draft.roundedHours : Number((durationSeconds / 3600).toFixed(2));
         updateActiveWorkspace((prev) => ({
           ...prev,
           attendance: prev.attendance.map((r) =>
             openIds.has(r.id)
-              ? { ...r, checkOutIso: now.toISOString(), checkOutDisplay: displayTime, durationSeconds }
+              ? {
+                  ...r,
+                  checkOutIso: now.toISOString(),
+                  checkOutDisplay: displayTime,
+                  durationSeconds,
+                  roundedHours: draft?.roundedHours,
+                  overtimeHours: draft?.overtimeHours,
+                  dailyActivities: draft?.dailyActivities,
+                  voiceTranscript: draft?.voiceTranscript,
+                }
               : r
           ),
           members: prev.members.map((m) =>
@@ -912,7 +1050,7 @@ export default function App() {
               ? {
                   ...m,
                   status: 'finalizado',
-                  weeklyHours: Number((m.weeklyHours + durationSeconds / 3600).toFixed(2)),
+                  weeklyHours: Number((m.weeklyHours + reportHours).toFixed(2)),
                 }
               : m
           ),
@@ -926,12 +1064,18 @@ export default function App() {
               action: 'SALIDA_VERIFICADA',
               validationMethod: usedMethod,
               integrityStatus: 'INTEGRO',
-              detail: `Salida registrada desde ${latest?.siteLabel || selectedSiteLabel}.`,
+              detail: `Salida verificada (${durationSeconds}s exactos · ${formatHoursEs(reportHours)}h reporte) desde ${latest?.siteLabel || selectedSiteLabel}${deviceSuffix}.`,
             },
             ...prev.auditLogs,
           ],
         }));
-        pushToast('success', `Salida registrada a las ${displayTime}.`);
+        setPendingCheckoutDraft(null);
+        pushToast(
+          'success',
+          draft
+            ? `Salida registrada (${displayTime}) · ${formatHoursEs(draft.roundedHours)} h confirmadas para reporte.`
+            : `Salida registrada a las ${displayTime}.`
+        );
         return `Salida registrada (${displayTime}). ¡A descansar!`;
       }
     },
@@ -943,6 +1087,7 @@ export default function App() {
       biometricState.action,
       openAttendanceRecords,
       selectedSiteLabel,
+      pendingCheckoutDraft,
       updateActiveWorkspace,
       pushToast,
     ]
@@ -1088,6 +1233,193 @@ export default function App() {
     );
   };
 
+  const handleSubmitLeaveRequest = async (payload: {
+    type: LeaveType;
+    startDate: string;
+    endDate: string;
+    businessDaysCount: number;
+    reason: string;
+    voiceTranscript?: string;
+    aiSource: AiEngineSource;
+  }) => {
+    if (!currentMember) throw new Error('Perfil de colaborador no disponible.');
+    const profile = resolveCollaboratorProfile(currentMember, currentEmployeeRecord);
+    const requesterGovernanceRole: RequesterGovernanceRole = isMasterAdminUser
+      ? 'master_admin'
+      : isAdminUser
+        ? 'rrhh'
+        : isLeaderUser
+          ? 'lider'
+          : 'colaborador';
+
+    const nowIso = new Date().toISOString();
+    const newLeave: LeaveRequest = {
+      id: makeSafeId('leave'),
+      ownerUid: currentMember.ownerUid,
+      anonymizedId: currentMember.anonymizedId,
+      memberId: currentMember.id,
+      memberName: currentMember.displayName,
+      chapter: profile.chapter,
+      chapterLead: profile.chapterLead,
+      squad: profile.squad,
+      type: payload.type,
+      startDate: payload.startDate,
+      endDate: payload.endDate,
+      businessDaysCount: payload.businessDaysCount,
+      reason: payload.reason,
+      voiceTranscript: payload.voiceTranscript,
+      aiSource: payload.aiSource,
+      status: 'pendiente',
+      reviewNote: '',
+      reviewedByRole: '',
+      requesterRole: requesterGovernanceRole,
+      createdAtIso: nowIso,
+    };
+
+    updateActiveWorkspace((prev) => ({
+      ...prev,
+      leaves: [newLeave, ...(prev.leaves || [])],
+      auditLogs: [
+        {
+          id: makeSafeId('log'),
+          ownerUid: currentMember.ownerUid,
+          timestampIso: nowIso,
+          anonymizedUserId: currentMember.anonymizedId,
+          actorRole: isAdminUser ? 'ADMIN_RRHH' : isLeaderUser ? 'LIDER_PM' : 'COLABORADOR',
+          action: 'SOLICITUD_VACACIONES',
+          validationMethod: payload.voiceTranscript ? 'VOZ_GEMINI_AI' : 'FORMULARIO_WEB',
+          integrityStatus: 'INTEGRO',
+          detail: `${payload.type} (${payload.startDate} → ${payload.endDate}, ${payload.businessDaysCount}d hábiles) enviada a ${profile.chapterLead}.`,
+        },
+        ...prev.auditLogs,
+      ],
+    }));
+
+    pushToast('info', `Solicitud de ${payload.type.toLowerCase()} enviada a ${profile.chapterLead}.`);
+  };
+
+  const handleReviewLeaveRequest = async (
+    leave: LeaveRequest,
+    decision: 'aprobado' | 'observado',
+    note: string
+  ) => {
+    const check = canApproveAdjustment(leave, approverContext, teamMembers);
+    if (!check.allowed) {
+      pushToast('warning', check.reason || 'No tienes permiso para resolver esta solicitud.');
+      return;
+    }
+    const reviewerRoleLabel = approverAuditRoleLabel(approverContext);
+    updateActiveWorkspace((prev) => ({
+      ...prev,
+      leaves: (prev.leaves || []).map((l) =>
+        l.id === leave.id
+          ? {
+              ...l,
+              status: decision,
+              reviewNote: note,
+              reviewedByRole: reviewerRoleLabel,
+              reviewedByName: approverContext.displayName,
+            }
+          : l
+      ),
+      auditLogs: [
+        {
+          id: makeSafeId('log'),
+          ownerUid: leave.ownerUid,
+          timestampIso: new Date().toISOString(),
+          anonymizedUserId: leave.anonymizedId,
+          actorRole: reviewerRoleLabel === 'LIDER_PM' ? 'LIDER_PM' : 'ADMIN_RRHH',
+          action: decision === 'aprobado' ? 'VACACIONES_APROBADAS' : 'VACACIONES_OBSERVADAS',
+          validationMethod: `RBAC_${reviewerRoleLabel}`,
+          integrityStatus: decision === 'aprobado' ? 'AJUSTE_AUDITADO' : 'OBSERVADO',
+          detail: `${leave.type} (${leave.startDate} → ${leave.endDate}) marcada como ${decision} por ${approverContext.displayName}.`,
+        },
+        ...prev.auditLogs,
+      ],
+    }));
+    pushToast(
+      decision === 'aprobado' ? 'success' : 'warning',
+      decision === 'aprobado'
+        ? `${leave.type} aprobada y sincronizada automáticamente con el reporte mensual.`
+        : `Solicitud de ${leave.type.toLowerCase()} marcada como observada.`
+    );
+  };
+
+  const handleUpdateReportConfig = useCallback(
+    (nextConfig: TenantReportConfig) => {
+      setTenants((prev) =>
+        prev.map((t) => (t.id === activeTenant.id ? { ...t, reportConfig: nextConfig } : t))
+      );
+      updateActiveWorkspace((prev) => ({
+        ...prev,
+        auditLogs: [
+          {
+            id: makeSafeId('log'),
+            ownerUid: otpSession?.anonymizedId || user?.uid || 'admin',
+            timestampIso: new Date().toISOString(),
+            anonymizedUserId: otpSession?.anonymizedId || 'RRHH-0001',
+            actorRole: 'ADMIN_RRHH',
+            action: 'FORMATO_REPORTE_ACTUALIZADO',
+            validationMethod: 'RBAC_ADMIN',
+            integrityStatus: 'INTEGRO',
+            detail: `Reglas de redondeo (±${nextConfig.roundingToleranceMinutes}m) y feriados actualizados para ${activeTenant.name}.`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      pushToast('success', `Formato de reportes y feriados guardado para ${activeTenant.name}.`);
+    },
+    [activeTenant.id, activeTenant.name, otpSession, user, updateActiveWorkspace, pushToast]
+  );
+
+  const handleUpdateCollaboratorTemplate = useCallback(
+    (patch: CollaboratorTemplatePatch) => {
+      updateActiveWorkspace((prev) => ({
+        ...prev,
+        directory: prev.directory.map((emp) =>
+          emp.anonymizedId === patch.anonymizedId
+            ? {
+                ...emp,
+                chapter: patch.chapter,
+                chapterLead: patch.chapterLead,
+                squad: patch.squad,
+                standardDailyHours: patch.standardDailyHours,
+                defaultActivities: patch.defaultActivities,
+              }
+            : emp
+        ),
+        members: prev.members.map((m) =>
+          m.anonymizedId === patch.anonymizedId
+            ? {
+                ...m,
+                chapter: patch.chapter,
+                chapterLead: patch.chapterLead,
+                squad: patch.squad,
+                standardDailyHours: patch.standardDailyHours,
+                defaultActivities: patch.defaultActivities,
+              }
+            : m
+        ),
+        auditLogs: [
+          {
+            id: makeSafeId('log'),
+            ownerUid: otpSession?.anonymizedId || user?.uid || 'admin',
+            timestampIso: new Date().toISOString(),
+            anonymizedUserId: patch.anonymizedId,
+            actorRole: 'ADMIN_RRHH',
+            action: 'PLANTILLA_COLABORADOR_ACTUALIZADA',
+            validationMethod: 'RBAC_ADMIN',
+            integrityStatus: 'INTEGRO',
+            detail: `Plantilla base actualizada: ${patch.chapter} · ${patch.chapterLead} · ${patch.squad} (${patch.standardDailyHours}h/día).`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      pushToast('success', 'Plantilla de actividades y jornada actualizada.');
+    },
+    [otpSession, user, updateActiveWorkspace, pushToast]
+  );
+
   const handleAddSite = async (payload: {
     name: string;
     type: SiteType;
@@ -1228,6 +1560,11 @@ export default function App() {
             roleTitle: c.roleTitle,
             project: c.project,
             clientName: c.clientName,
+            chapter: c.chapter,
+            chapterLead: c.chapterLead,
+            squad: c.squad || c.project,
+            standardDailyHours: c.standardDailyHours || 8,
+            defaultActivities: c.defaultActivities,
             weeklyHours: 0,
             status: 'pendiente' as const,
             currentSiteLabel: c.defaultSite || 'Remoto',
@@ -1330,6 +1667,19 @@ export default function App() {
         managerEmailMasked: enc?.emailMasked || maskEmailLocal(input.managerEmail),
         managerPhoneMasked: enc?.phoneMasked || (input.managerPhone ? maskPhoneLocal(input.managerPhone) : ''),
         hrEmail: input.hrEmail,
+        staffAccounts: input.hrEmail
+          ? [
+              {
+                id: makeSafeId('staff'),
+                role: 'rrhh',
+                fullName: 'Recursos Humanos',
+                email: input.hrEmail,
+                status: 'activo',
+                createdBy: otpSession?.email || user?.email || 'platform_owner',
+                createdAtIso: nowIso,
+              },
+            ]
+          : [],
         createdAtIso: nowIso,
       };
 
@@ -1350,7 +1700,100 @@ export default function App() {
         `Consultora "${newTenant.name}" activa en ${tenantSubdomainUrl(newTenant.slug)} (${SAAS_PLAN_DEFAULTS[newTenant.plan].label}).`
       );
     },
-    [usingFirestore, isAdminUser, pushToast]
+    [usingFirestore, isAdminUser, otpSession, user, pushToast]
+  );
+
+  const handleAddTenantStaff = useCallback(
+    (input: { role: TenantStaffRole; fullName: string; email: string; phone?: string }) => {
+      if (!isMasterAdminUser) return;
+      const nowIso = new Date().toISOString();
+      const newStaff: TenantStaffAccount = {
+        id: makeSafeId('staff'),
+        role: input.role,
+        fullName: input.fullName,
+        email: input.email.toLowerCase(),
+        phone: input.phone,
+        status: 'activo',
+        createdBy: otpSession?.email || user?.email || activeTenant.managerEmail,
+        createdAtIso: nowIso,
+      };
+      setTenants((prev) =>
+        prev.map((t) => {
+          if (t.id !== activeTenant.id) return t;
+          const existing = t.staffAccounts || [];
+          return {
+            ...t,
+            hrEmail: t.hrEmail || (input.role === 'rrhh' ? newStaff.email : t.hrEmail),
+            staffAccounts: [newStaff, ...existing],
+          };
+        })
+      );
+      updateActiveWorkspace((prev) => ({
+        ...prev,
+        auditLogs: [
+          {
+            id: makeSafeId('log'),
+            ownerUid: otpSession?.anonymizedId || user?.uid || 'master_admin',
+            timestampIso: nowIso,
+            anonymizedUserId: otpSession?.anonymizedId || 'ADMIN-MAESTRO',
+            actorRole: 'ADMIN_RRHH',
+            action: 'STAFF_CREADO',
+            validationMethod: 'RBAC_ADMIN_MAESTRO',
+            integrityStatus: 'INTEGRO',
+            detail: `Alta de ${input.role === 'rrhh' ? 'RR.HH.' : 'Líder / PM'}: ${input.fullName} (${maskEmailLocal(input.email)}).`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      pushToast(
+        'success',
+        `${input.role === 'rrhh' ? 'Cuenta RR.HH.' : 'Cuenta Líder / PM'} habilitada para ${input.fullName}.`
+      );
+    },
+    [isMasterAdminUser, otpSession, user, activeTenant.id, activeTenant.managerEmail, updateActiveWorkspace, pushToast]
+  );
+
+  const handleToggleTenantStaffStatus = useCallback(
+    (staffId: string) => {
+      if (!isMasterAdminUser) return;
+      const target = (activeTenant.staffAccounts || []).find((s) => s.id === staffId);
+      if (!target) return;
+      const nextStatus: 'activo' | 'inactivo' = target.status === 'activo' ? 'inactivo' : 'activo';
+      setTenants((prev) =>
+        prev.map((t) =>
+          t.id === activeTenant.id
+            ? {
+                ...t,
+                staffAccounts: (t.staffAccounts || []).map((s) =>
+                  s.id === staffId ? { ...s, status: nextStatus } : s
+                ),
+              }
+            : t
+        )
+      );
+      updateActiveWorkspace((prev) => ({
+        ...prev,
+        auditLogs: [
+          {
+            id: makeSafeId('log'),
+            ownerUid: otpSession?.anonymizedId || user?.uid || 'master_admin',
+            timestampIso: new Date().toISOString(),
+            anonymizedUserId: otpSession?.anonymizedId || 'ADMIN-MAESTRO',
+            actorRole: 'ADMIN_RRHH',
+            action: 'STAFF_ESTADO_ACTUALIZADO',
+            validationMethod: 'RBAC_ADMIN_MAESTRO',
+            integrityStatus: 'AJUSTE_AUDITADO',
+            detail: `Cuenta de gestión ${target.fullName} marcada como ${nextStatus}.`,
+          },
+          ...prev.auditLogs,
+        ],
+      }));
+      pushToast(
+        nextStatus === 'activo' ? 'success' : 'warning',
+        `${target.fullName}: cuenta ${nextStatus === 'activo' ? 'reactivada' : 'suspendida'}.`
+      );
+    },
+    [isMasterAdminUser, activeTenant.id, activeTenant.staffAccounts, otpSession, user, updateActiveWorkspace, pushToast]
   );
 
   const handleExtendTrial = useCallback(
@@ -1754,9 +2197,24 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 mx-auto w-full max-w-6xl px-4 sm:px-6 pt-6 pb-24 md:pb-10 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+      <main className="flex-1 mx-auto w-full max-w-6xl px-3.5 sm:px-6 pt-4 sm:pt-6 pb-24 md:pb-10 space-y-4 sm:space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
+          {/* Mobile single-line context */}
+          <p className="md:hidden text-xs text-[#5E6C84] dark:text-[#8C9BAB] truncate">
+            <strong className="font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+              {role === 'backoffice'
+                ? 'Backoffice SaaS'
+                : role === 'colaborador'
+                  ? 'Asistencia'
+                  : role === 'lider'
+                    ? 'Equipo y aprobaciones'
+                    : 'RR.HH.'}
+            </strong>
+            {role !== 'backoffice' ? ` · ${activeTenant.name}` : ''}
+          </p>
+
+          {/* Desktop full context */}
+          <p className="hidden md:block text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
             Vista activa:{' '}
             <strong className="font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
               {role === 'backoffice'
@@ -1816,12 +2274,22 @@ export default function App() {
           <CollaboratorView
             member={currentMember}
             attendance={attendance}
+            leaves={leaves}
             sites={sites}
             defaultSiteOptions={tenantDefaultSiteOptions}
             selectedSiteLabel={selectedSiteLabel}
+            trustedDevice={currentTrustedDevice}
+            onUnlinkTrustedDevice={handleUnlinkTrustedDevice}
             onSelectSiteLabel={setSelectedSiteLabel}
-            onTriggerClock={(action) => setBiometricState({ open: true, action })}
+            onTriggerClock={(action) => {
+              if (action === 'check_out' && activeAttendanceRecord) {
+                setShowShiftCloseModal(true);
+              } else {
+                setBiometricState({ open: true, action });
+              }
+            }}
             onOpenJustification={() => setShowJustificationModal(true)}
+            onOpenLeaveRequest={() => setShowLeaveModal(true)}
             loading={usingFirestore && activeTenant.id === 'idm_technology' && dataLoading}
           />
         )}
@@ -1830,8 +2298,10 @@ export default function App() {
           <LeaderView
             members={teamMembers}
             adjustments={adjustments}
+            leaves={leaves}
             approver={approverContext}
             onReview={handleReviewAdjustment}
+            onReviewLeave={handleReviewLeaveRequest}
           />
         )}
 
@@ -1841,16 +2311,23 @@ export default function App() {
             tenantName={activeTenant.name}
             members={teamMembers}
             employees={effectiveDirectory}
+            attendance={attendance}
+            leaves={leaves}
             sites={sites}
             auditLogs={auditLogs}
             adjustments={adjustments}
             isAdminUser={isAdminUser}
+            isMasterAdmin={isMasterAdminUser}
             decryptRole={decryptRole}
             availableClients={activeTenant.clients}
             availableSites={siteOptionLabels}
             onAddSite={handleAddSite}
             onImportEmployees={handleImportEmployees}
+            onUpdateCollaboratorTemplate={handleUpdateCollaboratorTemplate}
+            onUpdateReportConfig={handleUpdateReportConfig}
             onAuditPiiReveal={handleAuditPiiReveal}
+            onAddStaffAccount={handleAddTenantStaff}
+            onToggleStaffStatus={handleToggleTenantStaffStatus}
           />
         )}
       </main>
@@ -1898,12 +2375,31 @@ export default function App() {
         </nav>
       )}
 
+      <ShiftCloseModal
+        open={showShiftCloseModal}
+        member={currentMember}
+        employee={currentEmployeeRecord}
+        activeRecord={activeAttendanceRecord}
+        reportConfig={effectiveReportConfig}
+        onClose={() => setShowShiftCloseModal(false)}
+        onConfirm={(payload) => {
+          setPendingCheckoutDraft(payload);
+          setShowShiftCloseModal(false);
+          setBiometricState({ open: true, action: 'check_out' });
+        }}
+      />
+
       <BiometricModal
         open={biometricState.open}
         action={biometricState.action}
         siteLabel={activeAttendanceRecord ? activeAttendanceRecord.siteLabel : selectedSiteLabel}
+        tenantId={activeTenant.id}
+        userKey={currentUserKey || displayName}
+        userEmail={displayEmail}
         userLabel={displayEmail || displayName}
+        preferredVerification={currentUserPreferredVerification}
         onConfirm={handleBiometricConfirm}
+        onDeviceChange={() => setTrustedDeviceVersion((v) => v + 1)}
         onClose={() => setBiometricState((prev) => ({ ...prev, open: false }))}
       />
 
@@ -1912,6 +2408,15 @@ export default function App() {
         attendanceRecords={attendance.filter((r) => currentMember && r.memberId === currentMember.id)}
         onClose={() => setShowJustificationModal(false)}
         onSubmit={handleSubmitJustification}
+      />
+
+      <LeaveRequestModal
+        open={showLeaveModal}
+        member={currentMember}
+        employee={currentEmployeeRecord}
+        reportConfig={effectiveReportConfig}
+        onClose={() => setShowLeaveModal(false)}
+        onSubmit={handleSubmitLeaveRequest}
       />
 
       {activeEmployeeForOnboarding && (

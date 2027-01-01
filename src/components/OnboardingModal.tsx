@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { CheckCircle2, KeyRound, MapPin, ShieldCheck, Smartphone } from 'lucide-react';
+import { isMobileDevice } from '../lib/deviceAuth';
 import type { EmployeeRecord, PreferredVerification } from '../types';
 
 interface OnboardingModalProps {
@@ -18,7 +19,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
     employee.defaultSite || siteOptions[0] || 'Remoto'
   );
   const [preferredVerification, setPreferredVerification] = useState<PreferredVerification>(
-    employee.preferredVerification || 'otp'
+    employee.preferredVerification || (isMobileDevice() ? 'device' : 'otp')
   );
 
   return (
@@ -149,26 +150,6 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             <div className="space-y-2.5">
               <button
                 type="button"
-                onClick={() => setPreferredVerification('otp')}
-                className={`w-full flex items-start gap-3 rounded-lg border p-3.5 text-left transition ${
-                  preferredVerification === 'otp'
-                    ? 'border-[#0052CC] dark:border-[#579DFF] bg-[#0052CC]/8 dark:bg-[#579DFF]/15'
-                    : 'border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7]/50 dark:bg-[#1D2125]'
-                }`}
-              >
-                <KeyRound className="h-5 w-5 text-[#0052CC] dark:text-[#579DFF] shrink-0 mt-0.5" />
-                <div>
-                  <p className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                    Código OTP (recomendado en web)
-                  </p>
-                  <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-                    Recibes un código de 6 dígitos al marcar desde navegador.
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setPreferredVerification('device')}
                 className={`w-full flex items-start gap-3 rounded-lg border p-3.5 text-left transition ${
                   preferredVerification === 'device'
@@ -179,10 +160,30 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 <Smartphone className="h-5 w-5 text-[#0052CC] dark:text-[#579DFF] shrink-0 mt-0.5" />
                 <div>
                   <p className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                    Desbloqueo del teléfono
+                    Passkey / Dispositivo confiable (recomendado en móvil)
                   </p>
                   <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-                    Usa biometría, patrón o código PIN configurado por defecto.
+                    Usa Face ID, huella o PIN local en 1 toque. Sin pedir permisos GPS.
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPreferredVerification('otp')}
+                className={`w-full flex items-start gap-3 rounded-lg border p-3.5 text-left transition ${
+                  preferredVerification === 'otp'
+                    ? 'border-[#0052CC] dark:border-[#579DFF] bg-[#0052CC]/8 dark:bg-[#579DFF]/15'
+                    : 'border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7]/50 dark:bg-[#1D2125]'
+                }`}
+              >
+                <KeyRound className="h-5 w-5 text-[#0052CC] dark:text-[#579DFF] shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF]">
+                    Código OTP (ideal en PC o respaldo)
+                  </p>
+                  <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+                    Recibe un código de 6 dígitos validado en servidor al marcar desde cualquier navegador.
                   </p>
                 </div>
               </button>

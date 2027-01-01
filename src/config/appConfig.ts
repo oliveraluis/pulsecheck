@@ -1,4 +1,4 @@
-export type AppEnv = 'development' | 'certification' | 'production';
+export type AppEnv = 'development' | 'qa' | 'production';
 
 function readEnv(key: string, fallback = ''): string {
   const val = (import.meta.env?.[key] as string | undefined)?.trim();
@@ -25,7 +25,7 @@ function readBoolEnv(key: string, fallback: boolean): boolean {
 function normalizeEnv(raw: string): AppEnv {
   const lower = raw.toLowerCase();
   if (lower === 'production' || lower === 'prod') return 'production';
-  if (lower === 'certification' || lower === 'cert' || lower === 'staging') return 'certification';
+  if (lower === 'qa' || lower === 'certification' || lower === 'cert' || lower === 'staging') return 'qa';
   return 'development';
 }
 
@@ -42,6 +42,9 @@ export function slugifyKey(value: string): string {
 const appEnv = normalizeEnv(readEnv('VITE_APP_ENV', 'development'));
 const appName = readEnv('VITE_APP_NAME', 'PulseCheck');
 const saasBaseDomain = readEnv('VITE_SAAS_BASE_DOMAIN', 'pulsecheck.pe').toLowerCase();
+const rawSubdomainSuffix = (import.meta.env?.VITE_SUBDOMAIN_SUFFIX as string | undefined)?.trim().toLowerCase();
+const subdomainSuffix =
+  rawSubdomainSuffix !== undefined ? rawSubdomainSuffix : appEnv === 'qa' ? '-qa' : '';
 const tenantName = readEnv('VITE_TENANT_NAME', 'IDM Technology');
 const tenantId = slugifyKey(readEnv('VITE_TENANT_ID', tenantName));
 const tenantDomain = readEnv('VITE_TENANT_DOMAIN', 'idmtechnology.pe').toLowerCase();
@@ -72,6 +75,7 @@ export const APP_CONFIG = {
   appEnv,
   appName,
   saasBaseDomain,
+  subdomainSuffix,
   tenantId,
   tenantName,
   tenantDomain,
@@ -93,12 +97,14 @@ export const APP_CONFIG = {
   leaderDemoOtp,
   leader2DemoEmail,
   leader2DemoOtp,
+  isDevelopment: appEnv === 'development',
+  isQa: appEnv === 'qa',
   isProduction: appEnv === 'production',
   envLabel:
     appEnv === 'production'
       ? 'PROD'
-      : appEnv === 'certification'
-        ? 'CERT'
+      : appEnv === 'qa'
+        ? 'QA'
         : 'DEV',
 } as const;
 

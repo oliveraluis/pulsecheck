@@ -51,7 +51,7 @@ export const TenantNotFoundView: React.FC<TenantNotFoundViewProps> = ({
               Subdominio no encontrado
             </p>
             <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] text-balance">
-              {requestedSlug}.{APP_CONFIG.saasBaseDomain} aún no está activo.
+              {tenantSubdomainUrl(requestedSlug)} aún no está activo.
             </h1>
             <p className="text-sm leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB]">
               Es posible que el nombre tenga un error de escritura o que la consultora todavía no haya sido dada de alta en el Backoffice de {APP_CONFIG.appName}.
@@ -76,10 +76,10 @@ export const TenantNotFoundView: React.FC<TenantNotFoundViewProps> = ({
             </button>
           </div>
 
-          {tenants.length > 0 && (
+          {!APP_CONFIG.isProduction && tenants.length > 0 && (
             <div className="pt-5 border-t border-[#DFE1E6] dark:border-[#38414A] space-y-2.5">
               <p className="text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
-                Consultoras activas disponibles
+                Consultoras de prueba disponibles ({APP_CONFIG.envLabel})
               </p>
               <div className="divide-y divide-[#DFE1E6] dark:divide-[#38414A]">
                 {tenants.map((t) => (

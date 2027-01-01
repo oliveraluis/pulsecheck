@@ -9,6 +9,89 @@ export type BillingCycle = 'mensual' | 'anual';
 export type PaymentMethod = 'transferencia' | 'yape_plin' | 'tarjeta' | 'otro';
 export type PaymentStatus = 'pendiente_verificacion' | 'verificado' | 'rechazado';
 
+export type TenantStaffRole = 'rrhh' | 'lider';
+
+export interface TenantStaffAccount {
+  id: string;
+  role: TenantStaffRole;
+  fullName: string;
+  email: string;
+  phone?: string;
+  status: 'activo' | 'inactivo';
+  createdBy: string;
+  createdAtIso: string;
+}
+
+export type RecordType =
+  | 'Regular'
+  | 'Horas Extras'
+  | 'Feriado'
+  | 'Feriado Laborado'
+  | 'Vacaciones'
+  | 'Permiso'
+  | 'Descanso Médico';
+
+export interface DailyActivityEntry {
+  activity: string;
+  hours: number;
+  recordType: RecordType;
+  notes: string;
+}
+
+export interface HolidayItem {
+  date: string; // YYYY-MM-DD
+  name: string;
+  scope: 'peru_oficial' | 'consultora';
+}
+
+export interface TenantReportColumnLabels {
+  chapter: string;
+  chapterLead: string;
+  squad: string;
+  recordType: string;
+  duration: string;
+  activity: string;
+  notes: string;
+}
+
+export interface TenantReportConfig {
+  roundingToleranceMinutes: number;
+  overtimeStepHours: number;
+  lunchBreakMinutes: number;
+  columnLabels: TenantReportColumnLabels;
+  activityCatalog: string[];
+  customHolidays: HolidayItem[];
+}
+
+export type LeaveType = 'Vacaciones' | 'Permiso' | 'Descanso Médico' | 'Compensación';
+export type LeaveStatus = 'pendiente' | 'aprobado' | 'observado';
+
+export interface LeaveRequest {
+  id: string;
+  ownerUid: string;
+  anonymizedId: string;
+  memberId: string;
+  memberName: string;
+  chapter: string;
+  chapterLead: string;
+  squad: string;
+  type: LeaveType;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  businessDaysCount: number;
+  reason: string;
+  voiceTranscript?: string;
+  aiSource: AiEngineSource;
+  status: LeaveStatus;
+  reviewNote: string;
+  reviewedByRole: string;
+  reviewedByName?: string;
+  requesterRole?: RequesterGovernanceRole;
+  createdAtIso: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export interface ConsultoraTenant {
   id: string;
   slug: string;
@@ -36,6 +119,8 @@ export interface ConsultoraTenant {
   managerEmailMasked?: string;
   managerPhoneMasked?: string;
   hrEmail: string;
+  staffAccounts?: TenantStaffAccount[];
+  reportConfig?: TenantReportConfig;
   createdAtIso: string;
   updatedAt?: unknown;
 }
@@ -137,6 +222,11 @@ export interface TeamMember {
   currentSiteLabel: string;
   lastCheckInDisplay: string;
   isPrimaryDemoUser: boolean;
+  chapter?: string;
+  chapterLead?: string;
+  squad?: string;
+  standardDailyHours?: number;
+  defaultActivities?: DailyActivityEntry[];
   updatedAt?: unknown;
 }
 
@@ -153,6 +243,10 @@ export interface AttendanceRecord {
   checkOutIso: string;
   checkOutDisplay: string;
   durationSeconds: number;
+  roundedHours?: number;
+  overtimeHours?: number;
+  dailyActivities?: DailyActivityEntry[];
+  voiceTranscript?: string;
   siteLabel: string;
   validationMethod: ValidationMethod;
   auditStatus: AuditStatus;
@@ -213,6 +307,21 @@ export interface ParsedJustificationData {
   horaAjustada: string;
   motivo: string;
   categoria: JustificationCategory;
+}
+
+export type VoiceParseKind = 'daily_activities' | 'leave_request' | 'justification';
+
+export interface ParsedDailyActivitiesData {
+  activities: DailyActivityEntry[];
+  totalHours: number;
+  summaryNote: string;
+}
+
+export interface ParsedLeaveRequestData {
+  type: LeaveType;
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD
+  reason: string;
 }
 
 export interface TeamSummaryResponse {
@@ -292,6 +401,11 @@ export interface EmployeeRecord {
   defaultSite: string;
   contractType: string;
   startDate: string;
+  chapter?: string;
+  chapterLead?: string;
+  squad?: string;
+  standardDailyHours?: number;
+  defaultActivities?: DailyActivityEntry[];
   onboarded: boolean;
   preferredVerification: PreferredVerification;
   status: EmployeeStatus;

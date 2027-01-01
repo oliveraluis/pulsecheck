@@ -7,6 +7,7 @@ import {
   EyeOff,
   Globe,
   Inbox,
+  Laptop,
   Layers,
   Lock,
   Plus,
@@ -80,6 +81,34 @@ interface PlatformBackofficeViewProps {
 }
 
 type BackofficeTab = 'consultoras' | 'solicitudes' | 'planes' | 'pagos' | 'costos';
+
+const SEAT_BAR_CLASSES = [
+  'w-[5%]',
+  'w-[10%]',
+  'w-[15%]',
+  'w-[20%]',
+  'w-[25%]',
+  'w-[30%]',
+  'w-[35%]',
+  'w-[40%]',
+  'w-[45%]',
+  'w-[50%]',
+  'w-[55%]',
+  'w-[60%]',
+  'w-[65%]',
+  'w-[70%]',
+  'w-[75%]',
+  'w-[80%]',
+  'w-[85%]',
+  'w-[90%]',
+  'w-[95%]',
+  'w-full',
+] as const;
+
+function seatBarWidthClass(pct: number): string {
+  const step = Math.max(1, Math.min(20, Math.round(pct / 5)));
+  return SEAT_BAR_CLASSES[step - 1] || 'w-[5%]';
+}
 
 export const PlatformBackofficeView: React.FC<PlatformBackofficeViewProps> = ({
   tenants,
@@ -203,7 +232,7 @@ export const PlatformBackofficeView: React.FC<PlatformBackofficeViewProps> = ({
         managerName: managerName.trim(),
         managerEmail: managerEmail.trim().toLowerCase(),
         managerPhone: managerPhone.trim(),
-        hrEmail: (hrEmail.trim() || managerEmail.trim()).toLowerCase(),
+        hrEmail: hrEmail.trim().toLowerCase(),
       });
       setName('');
       setSlug('');
@@ -244,7 +273,7 @@ export const PlatformBackofficeView: React.FC<PlatformBackofficeViewProps> = ({
     setManagerName(lead.contactName);
     setManagerEmail(lead.contactEmail);
     setManagerPhone(lead.contactPhone);
-    setHrEmail(lead.contactEmail);
+    setHrEmail('');
     setConvertingLeadId(lead.id);
     setTab('consultoras');
     setShowCreate(true);
@@ -283,6 +312,16 @@ export const PlatformBackofficeView: React.FC<PlatformBackofficeViewProps> = ({
           {showCreate && tab === 'consultoras' ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
           {showCreate && tab === 'consultoras' ? 'Cerrar formulario' : 'Nueva consultora'}
         </button>
+      </section>
+
+      {/* Mobile hint: Backoffice SaaS is desktop-first */}
+      <section className="md:hidden rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-4 flex items-start gap-3">
+        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125]">
+          <Laptop className="h-4 w-4 text-[#0052CC] dark:text-[#579DFF]" />
+        </span>
+        <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
+          El Backoffice SaaS (pagos, comprobantes y calculadora de costos) está diseñado para operarse cómodamente desde laptop o escritorio.
+        </p>
       </section>
 
       {/* Section Tabs */}
@@ -562,13 +601,13 @@ export const PlatformBackofficeView: React.FC<PlatformBackofficeViewProps> = ({
 
                 <div>
                   <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                    Correo RR.HH. (1 cupo aparte)
+                    Correo RR.HH. inicial (opcional)
                   </label>
                   <input
                     type="email"
                     value={hrEmail}
                     onChange={(e) => setHrEmail(e.target.value)}
-                    placeholder="rrhh@consultora.pe"
+                    placeholder="Opcional: el Admin Maestro puede crearlo luego"
                     className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs font-mono text-[#172B4D] dark:text-[#B6C2CF]"
                   />
                 </div>
@@ -695,12 +734,11 @@ export const PlatformBackofficeView: React.FC<PlatformBackofficeViewProps> = ({
                           </div>
                           <div className="mt-1 h-1 w-full rounded-full bg-[#EBECF0] dark:bg-[#2C333A] overflow-hidden">
                             <div
-                              className={`h-full rounded-full ${
+                              className={`h-full rounded-full ${seatBarWidthClass(pct)} ${
                                 pct >= 100
                                   ? 'bg-[#DE350B] dark:bg-[#F87168]'
                                   : 'bg-[#0052CC] dark:bg-[#579DFF]'
                               }`}
-                              style={{ width: `${Math.max(4, pct)}%` }}
                             />
                           </div>
                           <div className="mt-0.5 text-[10px] font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">

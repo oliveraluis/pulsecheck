@@ -1,0 +1,179 @@
+# Render Blueprint for PulseCheck (DEV Ephemeral, QA release/*, PROD v*.*.*)
+# Docs: https://render.com/docs/blueprint-spec
+
+previews:
+  # Controlled previews: create ephemeral DEV environments only when triggered/labeled "preview"
+  generation: manual
+  expireAfterDays: 3
+
+services:
+  - type: web
+    name: pulsecheck-dev
+    runtime: node
+    region: oregon
+    plan: free
+    branch: main
+    autoDeploy: true
+    healthCheckPath: /api/health
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: NODE_ENV=production npx tsx server.ts
+    previews:
+      plan: free
+    envVars:
+      - fromGroup: pulsecheck-dev-env
+      - key: NODE_ENV
+        value: production
+      - key: VITE_APP_ENV
+        value: development
+      - key: VITE_SUBDOMAIN_SUFFIX
+        value: ""
+      - key: VITE_ENABLE_MOCKS
+        value: "true"
+
+  - type: web
+    name: pulsecheck-qa
+    runtime: node
+    region: oregon
+    plan: starter
+    branch: main
+    # Promoted exclusively by GitHub Actions on release/* branches using exact commit SHA
+    autoDeploy: false
+    healthCheckPath: /api/health
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: NODE_ENV=production npx tsx server.ts
+    envVars:
+      - fromGroup: pulsecheck-qa-env
+      - key: NODE_ENV
+        value: production
+      - key: VITE_APP_ENV
+        value: qa
+      - key: VITE_SUBDOMAIN_SUFFIX
+        value: -qa
+      - key: VITE_ENABLE_MOCKS
+        value: "true"
+
+  - type: web
+    name: pulsecheck-prod
+    runtime: node
+    region: oregon
+    plan: starter
+    branch: main
+    # Promoted exclusively by GitHub Actions on immutable semantic tags (v*.*.*)
+    autoDeploy: false
+    healthCheckPath: /api/health
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: NODE_ENV=production npx tsx server.ts
+    envVars:
+      - fromGroup: pulsecheck-prod-env
+      - key: NODE_ENV
+        value: production
+      - key: VITE_APP_ENV
+        value: production
+      - key: VITE_SUBDOMAIN_SUFFIX
+        value: ""
+      - key: VITE_ENABLE_MOCKS
+        value: "false"
+
+envVarGroups:
+  - name: pulsecheck-dev-env
+    envVars:
+      - key: VITE_APP_NAME
+        value: PulseCheck
+      - key: VITE_SAAS_BASE_DOMAIN
+        value: pulsecheck.pe
+      - key: GEMINI_MODEL
+        value: gemini-helium
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PII_ENCRYPTION_KEY
+        generateValue: true
+      - key: VITE_FIREBASE_API_KEY
+        sync: false
+      - key: VITE_FIREBASE_AUTH_DOMAIN
+        sync: false
+      - key: VITE_FIREBASE_PROJECT_ID
+        sync: false
+      - key: VITE_FIREBASE_STORAGE_BUCKET
+        sync: false
+      - key: VITE_FIREBASE_MESSAGING_SENDER_ID
+        sync: false
+      - key: VITE_FIREBASE_APP_ID
+        sync: false
+      - key: VITE_FIREBASE_DATABASE_ID
+        sync: false
+      - key: VITE_ADMIN_EMAILS
+        sync: false
+
+  - name: pulsecheck-qa-env
+    envVars:
+      - key: VITE_APP_NAME
+        value: PulseCheck
+      - key: VITE_SAAS_BASE_DOMAIN
+        value: pulsecheck.pe
+      - key: GEMINI_MODEL
+        value: gemini-helium
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PII_ENCRYPTION_KEY
+        generateValue: true
+      - key: VITE_FIREBASE_API_KEY
+        sync: false
+      - key: VITE_FIREBASE_AUTH_DOMAIN
+        sync: false
+      - key: VITE_FIREBASE_PROJECT_ID
+        sync: false
+      - key: VITE_FIREBASE_STORAGE_BUCKET
+        sync: false
+      - key: VITE_FIREBASE_MESSAGING_SENDER_ID
+        sync: false
+      - key: VITE_FIREBASE_APP_ID
+        sync: false
+      - key: VITE_FIREBASE_DATABASE_ID
+        sync: false
+      - key: VITE_ADMIN_EMAILS
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: OTP_FROM_EMAIL
+        sync: false
+      - key: PLATFORM_OWNER_EMAIL
+        sync: false
+      - key: PLATFORM_OWNER_MASTER_KEY
+        sync: false
+
+  - name: pulsecheck-prod-env
+    envVars:
+      - key: VITE_APP_NAME
+        value: PulseCheck
+      - key: VITE_SAAS_BASE_DOMAIN
+        value: pulsecheck.pe
+      - key: GEMINI_MODEL
+        value: gemini-helium
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PII_ENCRYPTION_KEY
+        generateValue: true
+      - key: VITE_FIREBASE_API_KEY
+        sync: false
+      - key: VITE_FIREBASE_AUTH_DOMAIN
+        sync: false
+      - key: VITE_FIREBASE_PROJECT_ID
+        sync: false
+      - key: VITE_FIREBASE_STORAGE_BUCKET
+        sync: false
+      - key: VITE_FIREBASE_MESSAGING_SENDER_ID
+        sync: false
+      - key: VITE_FIREBASE_APP_ID
+        sync: false
+      - key: VITE_FIREBASE_DATABASE_ID
+        sync: false
+      - key: VITE_ADMIN_EMAILS
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: OTP_FROM_EMAIL
+        sync: false
+      - key: PLATFORM_OWNER_EMAIL
+        sync: false
+      - key: PLATFORM_OWNER_MASTER_KEY
+        sync: false
