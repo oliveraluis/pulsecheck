@@ -1,0 +1,478 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && request.auth.token.email in [
+        'loliverv11@gmail.com',
+        'antoliveravasquez11@gmail.com'
+      ];
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidTeamMember(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'anonymizedId', 'displayName', 'roleTitle', 'project',
+        'clientName', 'weeklyHours', 'status', 'currentSiteLabel',
+        'lastCheckInDisplay', 'isPrimaryDemoUser', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'anonymizedId', 'displayName', 'roleTitle', 'project',
+        'clientName', 'weeklyHours', 'status', 'currentSiteLabel',
+        'lastCheckInDisplay', 'isPrimaryDemoUser', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.anonymizedId, 3, 40)
+      && data.anonymizedId.matches('^[a-zA-Z0-9_\\-]+$')
+      && isValidString(data.displayName, 2, 100)
+      && isValidString(data.roleTitle, 2, 80)
+      && isValidString(data.project, 2, 100)
+      && isValidString(data.clientName, 2, 100)
+      && data.weeklyHours is number && data.weeklyHours >= 0 && data.weeklyHours <= 120
+      && data.status in ['en_jornada', 'finalizado', 'pendiente']
+      && isValidString(data.currentSiteLabel, 2, 120)
+      && isValidString(data.lastCheckInDisplay, 0, 30)
+      && data.isPrimaryDemoUser is bool
+      && data.updatedAt == request.time;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'anonymizedId', 'memberId', 'memberName', 'clientName',
+        'dateLabel', 'checkInIso', 'checkInDisplay', 'checkOutIso',
+        'checkOutDisplay', 'durationSeconds', 'siteLabel', 'validationMethod',
+        'auditStatus', 'adjustmentNote', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'anonymizedId', 'memberId', 'memberName', 'clientName',
+        'dateLabel', 'checkInIso', 'checkInDisplay', 'checkOutIso',
+        'checkOutDisplay', 'durationSeconds', 'siteLabel', 'validationMethod',
+        'auditStatus', 'adjustmentNote', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.anonymizedId, 3, 40)
+      && data.anonymizedId.matches('^[a-zA-Z0-9_\\-]+$')
+      && isValidId(data.memberId)
+      && isValidString(data.memberName, 2, 100)
+      && isValidString(data.clientName, 2, 100)
+      && isValidString(data.dateLabel, 4, 30)
+      && isValidString(data.checkInIso, 10, 40)
+      && isValidString(data.checkInDisplay, 4, 20)
+      && isValidString(data.checkOutIso, 0, 40)
+      && isValidString(data.checkOutDisplay, 0, 20)
+      && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+      && isValidString(data.siteLabel, 2, 120)
+      && data.validationMethod in ['PASSKEY_IOS', 'WINDOWS_HELLO', 'IP_OFICINA', 'OTP_WEB', 'DEVICE_UNLOCK']
+      && data.auditStatus in ['verificado', 'ajustado_aprobado', 'en_revision', 'observado']
+      && isValidString(data.adjustmentNote, 0, 300)
+      && data.createdAt is timestamp
+      && data.updatedAt == request.time;
+    }
+
+    function isValidAdjustment(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'anonymizedId', 'memberName', 'attendanceId', 'rawText',
+        'fecha', 'horaAjustada', 'motivo', 'categoria', 'aiSource',
+        'status', 'reviewNote', 'reviewedByRole', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'anonymizedId', 'memberName', 'attendanceId', 'rawText',
+        'fecha', 'horaAjustada', 'motivo', 'categoria', 'aiSource',
+        'status', 'reviewNote', 'reviewedByRole', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.anonymizedId, 3, 40)
+      && data.anonymizedId.matches('^[a-zA-Z0-9_\\-]+$')
+      && isValidString(data.memberName, 2, 100)
+      && isValidString(data.attendanceId, 0, 128)
+      && isValidString(data.rawText, 4, 600)
+      && isValidString(data.fecha, 4, 40)
+      && isValidString(data.horaAjustada, 4, 20)
+      && isValidString(data.motivo, 3, 300)
+      && data.categoria in [
+        'Soporte / Pase a producción',
+        'Reunión cliente',
+        'Contingencia técnica',
+        'Omisión de marcado',
+        'Otro'
+      ]
+      && data.aiSource in ['gemini', 'local_fallback']
+      && data.status in ['pendiente', 'aprobado', 'observado']
+      && isValidString(data.reviewNote, 0, 300)
+      && isValidString(data.reviewedByRole, 0, 40)
+      && data.createdAt is timestamp
+      && data.updatedAt == request.time;
+    }
+
+    function isValidSite(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'name', 'type', 'city', 'radiusMeters', 'active', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'name', 'type', 'city', 'radiusMeters', 'active', 'createdAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.name, 3, 120)
+      && data.type in ['proveedor', 'cliente']
+      && isValidString(data.city, 2, 60)
+      && data.radiusMeters is number && data.radiusMeters >= 20 && data.radiusMeters <= 2000
+      && data.active is bool
+      && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'timestampIso', 'anonymizedUserId', 'actorRole', 'action',
+        'validationMethod', 'integrityStatus', 'detail', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'timestampIso', 'anonymizedUserId', 'actorRole', 'action',
+        'validationMethod', 'integrityStatus', 'detail', 'createdAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.timestampIso, 10, 40)
+      && isValidString(data.anonymizedUserId, 3, 40)
+      && data.anonymizedUserId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.actorRole in ['COLABORADOR', 'LIDER_PM', 'ADMIN_RRHH']
+      && isValidString(data.action, 3, 80)
+      && isValidString(data.validationMethod, 2, 40)
+      && data.integrityStatus in ['INTEGRO', 'AJUSTE_AUDITADO', 'OBSERVADO']
+      && isValidString(data.detail, 2, 300)
+      && data.createdAt == request.time;
+    }
+
+    function isValidAppMeta(data) {
+      return data.keys().hasAll(['ownerUid', 'seeded', 'seededAt'])
+        && data.keys().hasOnly(['ownerUid', 'seeded', 'seededAt'])
+        && isValidId(data.ownerUid)
+        && data.seeded is bool
+        && data.seededAt == request.time;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || isValidString(data[key], 0, maxLen);
+    }
+
+    function isValidEmployee(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'anonymizedId', 'dni', 'fullName', 'email', 'phone',
+        'birthDate', 'roleTitle', 'project', 'clientName', 'defaultSite',
+        'contractType', 'startDate', 'onboarded', 'preferredVerification',
+        'status', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'tenantId', 'anonymizedId', 'dni', 'fullName', 'email', 'phone',
+        'birthDate', 'dniEnc', 'emailEnc', 'phoneEnc', 'birthDateEnc',
+        'dniMasked', 'emailMasked', 'phoneMasked', 'birthDateMasked',
+        'dniHash', 'emailHash', 'phoneHash', 'piiEncrypted',
+        'roleTitle', 'project', 'clientName', 'defaultSite',
+        'contractType', 'startDate', 'onboarded', 'preferredVerification',
+        'status', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isOptionalString(data, 'tenantId', 80)
+      && isValidString(data.anonymizedId, 3, 40)
+      && data.anonymizedId.matches('^[a-zA-Z0-9_\\-]+$')
+      && isValidString(data.dni, 6, 20)
+      && isValidString(data.fullName, 2, 120)
+      && isValidString(data.email, 5, 120)
+      && isValidString(data.phone, 6, 30)
+      && isValidString(data.birthDate, 0, 20)
+      && isOptionalString(data, 'dniEnc', 400)
+      && isOptionalString(data, 'emailEnc', 400)
+      && isOptionalString(data, 'phoneEnc', 400)
+      && isOptionalString(data, 'birthDateEnc', 400)
+      && isOptionalString(data, 'dniMasked', 40)
+      && isOptionalString(data, 'emailMasked', 120)
+      && isOptionalString(data, 'phoneMasked', 40)
+      && isOptionalString(data, 'birthDateMasked', 40)
+      && isOptionalString(data, 'dniHash', 128)
+      && isOptionalString(data, 'emailHash', 128)
+      && isOptionalString(data, 'phoneHash', 128)
+      && (!('piiEncrypted' in data) || data.piiEncrypted is bool)
+      && isValidString(data.roleTitle, 0, 80)
+      && isValidString(data.project, 0, 100)
+      && isValidString(data.clientName, 0, 100)
+      && isValidString(data.defaultSite, 0, 120)
+      && isValidString(data.contractType, 0, 40)
+      && isValidString(data.startDate, 0, 20)
+      && data.onboarded is bool
+      && data.preferredVerification in ['otp', 'device']
+      && data.status in ['pendiente_activacion', 'activo', 'inactivo']
+      && data.createdAt is timestamp
+      && data.updatedAt == request.time;
+    }
+
+    function isValidTenant(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'slug', 'name', 'ruc', 'domains', 'clients', 'headquarters',
+        'plan', 'maxConsultants', 'monthlyFeeUsd', 'status', 'managerName',
+        'managerEmailMasked', 'managerPhoneMasked', 'hrEmail', 'createdAtIso', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'slug', 'name', 'ruc', 'domains', 'clients', 'headquarters',
+        'plan', 'maxConsultants', 'maxClients', 'maxHrUsers', 'maxManagers',
+        'monthlyFeeUsd', 'status', 'billingStatus', 'trialStartedAtIso',
+        'trialEndsAtIso', 'nextBillingDateIso', 'managerName',
+        'managerEmailMasked', 'managerPhoneMasked', 'managerEmailEnc', 'managerPhoneEnc',
+        'hrEmail', 'createdAtIso', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.slug, 2, 40)
+      && data.slug.matches('^[a-z0-9\\-]+$')
+      && isValidString(data.name, 2, 120)
+      && isValidString(data.ruc, 0, 20)
+      && data.domains is list && data.domains.size() <= 10
+      && data.clients is list && data.clients.size() <= 50
+      && isValidString(data.headquarters, 0, 120)
+      && data.plan in ['freemium', 'starter', 'growth', 'enterprise', 'corporativo', 'trial']
+      && data.maxConsultants is number && data.maxConsultants >= 1 && data.maxConsultants <= 10000
+      && (!('maxClients' in data) || (data.maxClients is number && data.maxClients >= 1 && data.maxClients <= 10000))
+      && (!('maxHrUsers' in data) || (data.maxHrUsers is number && data.maxHrUsers >= 1 && data.maxHrUsers <= 100))
+      && (!('maxManagers' in data) || (data.maxManagers is number && data.maxManagers >= 1 && data.maxManagers <= 100))
+      && data.monthlyFeeUsd is number && data.monthlyFeeUsd >= 0 && data.monthlyFeeUsd <= 50000
+      && data.status in ['activo', 'prueba', 'suspendido']
+      && (!('billingStatus' in data) || data.billingStatus in ['en_prueba', 'al_dia', 'por_vencer', 'vencido', 'suspendido'])
+      && isOptionalString(data, 'trialStartedAtIso', 40)
+      && isOptionalString(data, 'trialEndsAtIso', 40)
+      && isOptionalString(data, 'nextBillingDateIso', 40)
+      && isValidString(data.managerName, 2, 100)
+      && isValidString(data.managerEmailMasked, 0, 120)
+      && isValidString(data.managerPhoneMasked, 0, 40)
+      && isOptionalString(data, 'managerEmailEnc', 400)
+      && isOptionalString(data, 'managerPhoneEnc', 400)
+      && isValidString(data.hrEmail, 0, 120)
+      && isValidString(data.createdAtIso, 10, 40)
+      && data.updatedAt == request.time;
+    }
+
+    function isValidTenantPayment(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'tenantId', 'tenantName', 'plan', 'billingCycle',
+        'periodLabel', 'amountUsd', 'exchangeRate', 'amountPen', 'method',
+        'operationNumber', 'paidAtIso', 'notes', 'status', 'createdAtIso', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'tenantId', 'tenantName', 'plan', 'billingCycle',
+        'periodLabel', 'consultantCount', 'amountUsd', 'exchangeRate', 'amountPen', 'method',
+        'operationNumber', 'paidAtIso', 'notes', 'receiptDataUrl',
+        'receiptFileName', 'receiptSizeKb', 'status', 'verifiedBy',
+        'verifiedAtIso', 'createdAtIso', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidId(data.tenantId)
+      && isValidString(data.tenantName, 2, 120)
+      && data.plan in ['freemium', 'starter', 'growth', 'enterprise', 'corporativo']
+      && data.billingCycle in ['mensual', 'anual']
+      && isValidString(data.periodLabel, 0, 60)
+      && (!('consultantCount' in data) || (data.consultantCount is number && data.consultantCount >= 1 && data.consultantCount <= 10000))
+      && data.amountUsd is number && data.amountUsd >= 0 && data.amountUsd <= 200000
+      && data.exchangeRate is number && data.exchangeRate >= 1 && data.exchangeRate <= 20
+      && data.amountPen is number && data.amountPen >= 0 && data.amountPen <= 2000000
+      && data.method in ['transferencia', 'yape_plin', 'tarjeta', 'otro']
+      && isValidString(data.operationNumber, 2, 80)
+      && isValidString(data.paidAtIso, 10, 40)
+      && isValidString(data.notes, 0, 300)
+      && isOptionalString(data, 'receiptDataUrl', 480000)
+      && isOptionalString(data, 'receiptFileName', 100)
+      && (!('receiptSizeKb' in data) || (data.receiptSizeKb is number && data.receiptSizeKb >= 0 && data.receiptSizeKb <= 500))
+      && data.status in ['pendiente_verificacion', 'verificado', 'rechazado']
+      && isOptionalString(data, 'verifiedBy', 100)
+      && isOptionalString(data, 'verifiedAtIso', 40)
+      && isValidString(data.createdAtIso, 10, 40)
+      && data.updatedAt == request.time;
+    }
+
+    // --- Collection Rules ---
+
+    match /teamMembers/{memberId} {
+      allow get: if isSignedIn() && isValidId(memberId) && (
+        (resource == null && memberId == 'self_' + request.auth.uid)
+        || isAdmin()
+        || (resource != null && existing().ownerUid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerified() && isValidId(memberId) && isValidTeamMember(incoming())
+        && (isAdmin() || incoming().ownerUid == request.auth.uid);
+      allow update: if isVerified() && isValidId(memberId) && isValidTeamMember(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && (
+          isAdmin()
+          || (
+            existing().ownerUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'currentSiteLabel', 'lastCheckInDisplay', 'weeklyHours', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /attendance/{recordId} {
+      allow get: if isSignedIn() && isValidId(recordId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerified() && isValidId(recordId) && isValidAttendance(incoming())
+        && incoming().createdAt == request.time
+        && (isAdmin() || incoming().ownerUid == request.auth.uid);
+      allow update: if isVerified() && isValidId(recordId) && isValidAttendance(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'checkOutIso', 'checkOutDisplay', 'durationSeconds', 'auditStatus', 'adjustmentNote', 'updatedAt'
+            ])
+          )
+          || (
+            existing().ownerUid == request.auth.uid
+            && existing().checkOutIso == ''
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'checkOutIso', 'checkOutDisplay', 'durationSeconds', 'updatedAt'
+            ])
+          )
+          || (
+            existing().ownerUid == request.auth.uid
+            && incoming().auditStatus == 'en_revision'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'auditStatus', 'adjustmentNote', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /adjustments/{adjustmentId} {
+      allow get: if isSignedIn() && isValidId(adjustmentId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerified() && isValidId(adjustmentId) && isValidAdjustment(incoming())
+        && incoming().createdAt == request.time
+        && incoming().status == 'pendiente'
+        && (isAdmin() || incoming().ownerUid == request.auth.uid);
+      allow update: if isVerified() && isValidId(adjustmentId) && isValidAdjustment(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && existing().status == 'pendiente'
+        && incoming().status in ['aprobado', 'observado']
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'reviewNote', 'reviewedByRole', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /sites/{siteId} {
+      allow get: if isSignedIn() && isValidId(siteId) && (isAdmin() || existing().active == true);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.active == true);
+      allow create: if isAdmin() && isValidId(siteId) && isValidSite(incoming())
+        && incoming().createdAt == request.time
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isAdmin() && isValidId(siteId) && isValidSite(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'city', 'radiusMeters', 'active']);
+      allow delete: if false;
+    }
+
+    // Strictly immutable audit log — NO updates or deletes permitted for anyone
+    match /auditLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && (isAdmin() || existing().ownerUid == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerified() && isValidId(logId) && isValidAuditLog(incoming())
+        && (
+          isAdmin()
+          || (
+            incoming().ownerUid == request.auth.uid
+            && incoming().actorRole == 'COLABORADOR'
+          )
+        );
+      allow update, delete: if false;
+    }
+
+    match /appMeta/{docId} {
+      allow get: if isSignedIn() && isValidId(docId) && (resource == null || isAdmin() || existing().ownerUid == request.auth.uid);
+      allow create: if isVerified() && isValidId(docId) && isValidAppMeta(incoming())
+        && (isAdmin() || incoming().ownerUid == request.auth.uid);
+      allow update, delete: if false;
+    }
+
+    // Strict PII Isolation: only verified HR/Admin can access employee roster (DNI, phone, birth date, email)
+    match /employeeDirectory/{employeeId} {
+      allow get: if isAdmin() && isValidId(employeeId);
+      allow list: if isAdmin() && resource.data.status in ['pendiente_activacion', 'activo', 'inactivo'];
+      allow create: if isAdmin() && isValidId(employeeId) && isValidEmployee(incoming())
+        && incoming().createdAt == request.time
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isAdmin() && isValidId(employeeId) && isValidEmployee(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'phone', 'birthDate', 'roleTitle', 'project',
+          'clientName', 'defaultSite', 'contractType', 'startDate',
+          'dniEnc', 'emailEnc', 'phoneEnc', 'birthDateEnc',
+          'dniMasked', 'emailMasked', 'phoneMasked', 'birthDateMasked',
+          'dniHash', 'emailHash', 'phoneHash', 'piiEncrypted', 'tenantId',
+          'onboarded', 'preferredVerification', 'status', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Multi-consultora SaaS tenant catalog — strictly admin-only access
+    match /tenants/{tenantId} {
+      allow get: if isAdmin() && isValidId(tenantId);
+      allow list: if isAdmin() && resource.data.status in ['activo', 'prueba', 'suspendido'];
+      allow create: if isAdmin() && isValidId(tenantId) && isValidTenant(incoming())
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isAdmin() && isValidId(tenantId) && isValidTenant(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAtIso == existing().createdAtIso
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'ruc', 'domains', 'clients', 'headquarters', 'plan',
+          'maxConsultants', 'maxClients', 'maxHrUsers', 'maxManagers',
+          'monthlyFeeUsd', 'status', 'billingStatus', 'trialStartedAtIso',
+          'trialEndsAtIso', 'nextBillingDateIso', 'managerName',
+          'managerEmailMasked', 'managerPhoneMasked', 'managerEmailEnc',
+          'managerPhoneEnc', 'hrEmail', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // SaaS payments & compressed receipt screenshots — strictly admin-only, immutable delete
+    match /tenantPayments/{paymentId} {
+      allow get: if isAdmin() && isValidId(paymentId);
+      allow list: if isAdmin() && resource.data.status in ['pendiente_verificacion', 'verificado', 'rechazado'];
+      allow create: if isAdmin() && isValidId(paymentId) && isValidTenantPayment(incoming())
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isAdmin() && isValidId(paymentId) && isValidTenantPayment(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().tenantId == existing().tenantId
+        && incoming().createdAtIso == existing().createdAtIso
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'verifiedBy', 'verifiedAtIso', 'notes', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

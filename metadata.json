@@ -1,0 +1,6 @@
+{
+  "name": "PulseCheck",
+  "description": "Gestión inteligente de asistencia para consultoras con biometría local simulada (Passkeys), extracción IA con Gemini, RBAC y cumplimiento Ley N° 29733.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
