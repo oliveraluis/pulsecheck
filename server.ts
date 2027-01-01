@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
@@ -26,8 +27,13 @@ const PLATFORM_OWNER_EMAIL = (
 )
   .trim()
   .toLowerCase();
+const PLATFORM_OWNER_BACKUP_EMAIL = (process.env.PLATFORM_OWNER_BACKUP_EMAIL || '')
+  .trim()
+  .toLowerCase();
 const ENV_OWNER_MASTER_KEY = (process.env.PLATFORM_OWNER_MASTER_KEY || '').trim();
 const ENV_OWNER_KEY_HASH = (process.env.PLATFORM_OWNER_KEY_HASH || '').trim();
+const ENV_OWNER_BACKUP_KEY = (process.env.PLATFORM_OWNER_BACKUP_KEY || '').trim();
+const ENV_OWNER_BACKUP_KEY_HASH = (process.env.PLATFORM_OWNER_BACKUP_KEY_HASH || '').trim();
 
 // Server-side AES-256-GCM master key (never exposed to browser)
 const rawPiiKey = (process.env.PII_ENCRYPTION_KEY || '').trim();
@@ -37,23 +43,39 @@ const PII_KEY: Buffer = PII_KEY_CONFIGURED
   : crypto.randomBytes(32);
 const BLIND_INDEX_KEY: Buffer = crypto.createHmac('sha256', PII_KEY).update('pulsecheck-blind-index-v1').digest();
 
-// Hash env-provided owner private key at boot with a random salt so we never compare raw strings directly
-const ENV_OWNER_KEY_RECORD: { salt: string; hash: string } | null = (() => {
-  if (ENV_OWNER_KEY_HASH.startsWith('scrypt:')) {
-    const parts = ENV_OWNER_KEY_HASH.split(':');
+interface ScryptKeyRecord {
+  salt: string;
+  hash: string;
+  createdAtIso?: string;
+}
+
+function buildScryptRecordFromEnv(hashEnv: string, plainEnv: string): ScryptKeyRecord | null {
+  if (hashEnv.startsWith('scrypt:')) {
+    const parts = hashEnv.split(':');
     if (parts.length === 3 && parts[1].length >= 16 && parts[2].length === 128) {
       return { salt: parts[1], hash: parts[2] };
     }
   }
-  if (ENV_OWNER_MASTER_KEY.length >= 16) {
+  if (plainEnv.length >= 16) {
     const salt = crypto.randomBytes(16).toString('hex');
-    const hash = crypto.scryptSync(ENV_OWNER_MASTER_KEY, salt, 64).toString('hex');
+    const hash = crypto.scryptSync(plainEnv, salt, 64).toString('hex');
     return { salt, hash };
   }
   return null;
-})();
+}
 
-let claimedOwnerKeyRecord: { salt: string; hash: string; createdAtIso: string } | null = null;
+// Hash env-provided owner primary & backup keys at boot so raw strings are never compared directly
+const ENV_OWNER_KEY_RECORD: ScryptKeyRecord | null = buildScryptRecordFromEnv(
+  ENV_OWNER_KEY_HASH,
+  ENV_OWNER_MASTER_KEY
+);
+const ENV_OWNER_BACKUP_KEY_RECORD: ScryptKeyRecord | null = buildScryptRecordFromEnv(
+  ENV_OWNER_BACKUP_KEY_HASH,
+  ENV_OWNER_BACKUP_KEY
+);
+
+let claimedOwnerKeyRecord: ScryptKeyRecord | null = null;
+let claimedOwnerBackupKeyRecord: ScryptKeyRecord | null = null;
 
 function getOwnerKeySource(): 'env_hash' | 'env_key' | 'bootstrapped' | 'unconfigured' {
   if (ENV_OWNER_KEY_HASH.startsWith('scrypt:') && ENV_OWNER_KEY_RECORD) return 'env_hash';
@@ -62,19 +84,52 @@ function getOwnerKeySource(): 'env_hash' | 'env_key' | 'bootstrapped' | 'unconfi
   return 'unconfigured';
 }
 
-function verifyOwnerPrivateKey(candidate: string): boolean {
+function hasBackupKeyConfigured(): boolean {
+  return Boolean(ENV_OWNER_BACKUP_KEY_RECORD || claimedOwnerBackupKeyRecord);
+}
+
+function verifyScryptRecord(candidate: string, record: ScryptKeyRecord | null): boolean {
   const clean = String(candidate || '').trim();
-  if (clean.length < 16 || clean.length > 256) return false;
-  const activeRecord = ENV_OWNER_KEY_RECORD || claimedOwnerKeyRecord;
-  if (!activeRecord) return false;
+  if (clean.length < 16 || clean.length > 256 || !record) return false;
   try {
-    const derived = crypto.scryptSync(clean, activeRecord.salt, 64);
-    const expected = Buffer.from(activeRecord.hash, 'hex');
+    const derived = crypto.scryptSync(clean, record.salt, 64);
+    const expected = Buffer.from(record.hash, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
   } catch {
     return false;
   }
+}
+
+function verifyOwnerCredentials(
+  email: string,
+  candidateKey: string
+): { matched: true; accountType: 'primary' | 'backup'; resolvedEmail: string } | { matched: false } {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail) return { matched: false };
+
+  const primaryRecord = ENV_OWNER_KEY_RECORD || claimedOwnerKeyRecord;
+  const backupRecord = ENV_OWNER_BACKUP_KEY_RECORD || claimedOwnerBackupKeyRecord;
+
+  const isPrimaryEmail = timingSafeTextEqual(cleanEmail, PLATFORM_OWNER_EMAIL);
+  const isBackupEmail =
+    Boolean(PLATFORM_OWNER_BACKUP_EMAIL) && timingSafeTextEqual(cleanEmail, PLATFORM_OWNER_BACKUP_EMAIL);
+
+  const primaryKeyOk = verifyScryptRecord(candidateKey, primaryRecord);
+  const backupKeyOk = verifyScryptRecord(candidateKey, backupRecord);
+
+  // Backup account requires the backup recovery key (strict factor separation)
+  if (isBackupEmail && backupKeyOk) {
+    return { matched: true, accountType: 'backup', resolvedEmail: PLATFORM_OWNER_BACKUP_EMAIL };
+  }
+  // Primary account accepts primary key; if no separate backup email is set, also allows emergency backup key
+  if (isPrimaryEmail && primaryKeyOk) {
+    return { matched: true, accountType: 'primary', resolvedEmail: PLATFORM_OWNER_EMAIL };
+  }
+  if (isPrimaryEmail && !PLATFORM_OWNER_BACKUP_EMAIL && backupKeyOk) {
+    return { matched: true, accountType: 'backup', resolvedEmail: PLATFORM_OWNER_EMAIL };
+  }
+  return { matched: false };
 }
 
 interface WebAuthnChallengeEntry {
@@ -99,12 +154,14 @@ interface CheckInOtpEntry {
 interface OwnerOtpEntry {
   codeHash: string;
   email: string;
+  accountType: 'primary' | 'backup';
   attempts: number;
   expiresAt: number;
 }
 
 interface OwnerSessionEntry {
   email: string;
+  accountType: 'primary' | 'backup';
   expiresAt: number;
 }
 
@@ -1146,6 +1203,8 @@ async function startServer() {
     res.json({
       configured: source !== 'unconfigured',
       source,
+      backupConfigured: hasBackupKeyConfigured(),
+      backupEmailConfigured: Boolean(PLATFORM_OWNER_BACKUP_EMAIL),
       env: APP_ENV,
       isDev: IS_DEV_APP_ENV,
       otpDeliveryMode,
@@ -1153,7 +1212,7 @@ async function startServer() {
     });
   });
 
-  // One-Time Private Master Key Bootstrap (locks permanently once claimed; overridden by Render Secret)
+  // One-Time Primary + Backup Private Key Bootstrap (locks permanently once claimed; overridden by Render Secret)
   app.post('/api/auth/owner/bootstrap', (req, res) => {
     const source = getOwnerKeySource();
     if (source !== 'unconfigured') {
@@ -1164,27 +1223,42 @@ async function startServer() {
     }
 
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 120) : '';
-    if (!email || !timingSafeTextEqual(email, PLATFORM_OWNER_EMAIL)) {
-      res.status(403).json({ error: 'Solo el correo maestro autorizado puede inicializar la llave privada.' });
+    const isPrimary = Boolean(email) && timingSafeTextEqual(email, PLATFORM_OWNER_EMAIL);
+    const isBackup =
+      Boolean(email) &&
+      Boolean(PLATFORM_OWNER_BACKUP_EMAIL) &&
+      timingSafeTextEqual(email, PLATFORM_OWNER_BACKUP_EMAIL);
+
+    if (!isPrimary && !isBackup) {
+      res.status(403).json({ error: 'Solo el correo maestro autorizado puede inicializar las llaves privadas.' });
       return;
     }
+
+    const createdAtIso = new Date().toISOString();
 
     const privateKey = `pc_pk_${crypto.randomBytes(32).toString('hex')}`;
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = crypto.scryptSync(privateKey, salt, 64).toString('hex');
-    const createdAtIso = new Date().toISOString();
+
+    const backupKey = `pc_bk_${crypto.randomBytes(32).toString('hex')}`;
+    const backupSalt = crypto.randomBytes(16).toString('hex');
+    const backupHash = crypto.scryptSync(backupKey, backupSalt, 64).toString('hex');
 
     claimedOwnerKeyRecord = { salt, hash, createdAtIso };
+    claimedOwnerBackupKeyRecord = { salt: backupSalt, hash: backupHash, createdAtIso };
 
     res.json({
       privateKey,
       keyHash: `scrypt:${salt}:${hash}`,
+      backupKey,
+      backupKeyHash: `scrypt:${backupSalt}:${backupHash}`,
       createdAtIso,
       ownerEmail: PLATFORM_OWNER_EMAIL,
+      backupEmailConfigured: Boolean(PLATFORM_OWNER_BACKUP_EMAIL),
     });
   });
 
-  // Platform Owner 2FA Factor 1: Verify Private Master Key -> Dispatch Factor 2 OTP
+  // Platform Owner 2FA Factor 1: Verify Primary OR Break-Glass Backup Key -> Dispatch Factor 2 OTP
   app.post('/api/auth/owner/challenge', async (req, res) => {
     const now = Date.now();
     pruneExpiredAuthEntries(now);
@@ -1200,7 +1274,7 @@ async function startServer() {
     }
 
     const source = getOwnerKeySource();
-    if (source === 'unconfigured') {
+    if (source === 'unconfigured' && !hasBackupKeyConfigured()) {
       res.status(412).json({
         error: 'Aún no se ha inicializado la llave privada maestra del entorno.',
       });
@@ -1210,24 +1284,23 @@ async function startServer() {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 120) : '';
     const privateKey = typeof req.body?.privateKey === 'string' ? req.body.privateKey.trim().slice(0, 256) : '';
 
-    const emailMatches = Boolean(email) && timingSafeTextEqual(email, PLATFORM_OWNER_EMAIL);
-    const keyMatches = verifyOwnerPrivateKey(privateKey);
-
-    if (!emailMatches || !keyMatches) {
+    const verification = verifyOwnerCredentials(email, privateKey);
+    if (!verification.matched) {
       const currentCount = failures && failures.resetAt > now ? failures.count + 1 : 1;
       ownerKeyFailuresByIp.set(clientIp, {
         count: currentCount,
         resetAt: failures && failures.resetAt > now ? failures.resetAt : now + OWNER_KEY_WINDOW_MS,
       });
       res.status(401).json({
-        error: 'Credenciales de propietario inválidas. Verifica el correo y tu llave privada maestra.',
+        error: 'Credenciales de propietario inválidas. Verifica el correo y tu llave privada o de emergencia.',
       });
       return;
     }
 
     ownerKeyFailuresByIp.delete(clientIp);
 
-    const cooldownKey = `owner:${PLATFORM_OWNER_EMAIL}`;
+    const targetEmail = verification.resolvedEmail;
+    const cooldownKey = `owner:${targetEmail}`;
     const cooldownUntil = otpCooldownByUser.get(cooldownKey) || 0;
     if (cooldownUntil > now) {
       const waitSec = Math.ceil((cooldownUntil - now) / 1000);
@@ -1238,11 +1311,12 @@ async function startServer() {
     const challengeId = crypto.randomBytes(16).toString('hex');
     const code = String(crypto.randomInt(100000, 1000000));
     const codeHash = computeOtpHash(challengeId, code);
-    const maskedDestination = maskEmail(PLATFORM_OWNER_EMAIL);
+    const maskedDestination = maskEmail(targetEmail);
 
     ownerOtpStore.set(challengeId, {
       codeHash,
-      email: PLATFORM_OWNER_EMAIL,
+      email: targetEmail,
+      accountType: verification.accountType,
       attempts: 0,
       expiresAt: now + OTP_TTL_MS,
     });
@@ -1270,8 +1344,11 @@ async function startServer() {
     }
 
     const emailResult = await sendCheckInOtpEmail({
-      to: PLATFORM_OWNER_EMAIL,
-      userName: 'Super Admin PulseCheck',
+      to: targetEmail,
+      userName:
+        verification.accountType === 'backup'
+          ? 'Super Admin PulseCheck (Respaldo)'
+          : 'Super Admin PulseCheck',
       code,
       action: 'owner_2fa',
     });
@@ -1294,6 +1371,7 @@ async function startServer() {
   });
 
   // Platform Owner 2FA Factor 2: Verify OTP -> Issue ephemeral in-memory session token
+  // Backup break-glass login automatically revokes all previous active owner sessions
   app.post('/api/auth/owner/verify', (req, res) => {
     const now = Date.now();
     pruneExpiredAuthEntries(now);
@@ -1334,13 +1412,27 @@ async function startServer() {
     }
 
     ownerOtpStore.delete(challengeId);
+
+    let revokedPreviousSessions = 0;
+    if (entry.accountType === 'backup') {
+      revokedPreviousSessions = ownerSessions.size;
+      ownerSessions.clear();
+    }
+
     const ownerToken = crypto.randomBytes(32).toString('hex');
     const expiresAt = now + OWNER_SESSION_TTL_MS;
-    ownerSessions.set(ownerToken, { email: entry.email, expiresAt });
+    ownerSessions.set(ownerToken, {
+      email: entry.email,
+      accountType: entry.accountType,
+      expiresAt,
+    });
 
     res.json({
       verified: true,
       ownerToken,
+      ownerEmail: entry.email,
+      accountType: entry.accountType,
+      revokedPreviousSessions,
       expiresAtIso: new Date(expiresAt).toISOString(),
     });
   });
@@ -1352,6 +1444,29 @@ async function startServer() {
       ownerSessions.delete(token);
     }
     res.json({ ok: true });
+  });
+
+  // Emergency Kill Switch: revoke all other active Platform Owner sessions
+  app.post('/api/auth/owner/revoke-all', (req, res) => {
+    const now = Date.now();
+    pruneExpiredAuthEntries(now);
+
+    const authHeader = req.get('authorization') || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const current = token ? ownerSessions.get(token) : undefined;
+    if (!current || current.expiresAt <= now) {
+      res.status(401).json({ error: 'Sesión de propietario inválida o expirada.' });
+      return;
+    }
+
+    let revoked = 0;
+    for (const key of ownerSessions.keys()) {
+      if (key !== token) {
+        ownerSessions.delete(key);
+        revoked += 1;
+      }
+    }
+    res.json({ ok: true, revokedSessions: revoked });
   });
 
   // Server-side PII Encryption (AES-256-GCM + HMAC-SHA256 blind indexes for lookup)
@@ -1918,13 +2033,33 @@ async function startServer() {
     });
   });
 
+  const httpServer = http.createServer(app);
+
   if (!isProduction) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: false,
+        hmr: hmrDisabled ? false : { server: httpServer },
       },
+      plugins: hmrDisabled
+        ? [
+            {
+              name: 'disable-vite-client-ws-when-hmr-off',
+              enforce: 'post',
+              transform(code: string, id: string) {
+                if (id.includes('vite/dist/client/client.mjs') || id.endsWith('/@vite/client')) {
+                  return code.replace(
+                    'transport.connect(createHMRHandler(handleMessage));',
+                    '/* HMR disabled: skip WebSocket connection */'
+                  );
+                }
+                return null;
+              },
+            },
+          ]
+        : [],
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1938,7 +2073,7 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`${APP_NAME} [${TENANT_NAME} · ${APP_ENV}] server running on http://0.0.0.0:${PORT}`);
   });
 }

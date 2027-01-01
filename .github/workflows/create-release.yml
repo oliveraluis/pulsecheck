@@ -1,0 +1,194 @@
+name: Create Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_bump:
+        description: 'Versionado desde package.json (equivalente a build.gradle)'
+        type: choice
+        required: true
+        default: use_package_json
+        options:
+          - use_package_json
+          - patch
+          - minor
+          - major
+      deploy_to_qa:
+        description: 'Desplegar inmediatamente en Render QA'
+        type: boolean
+        required: true
+        default: true
+      create_github_prerelease:
+        description: 'Crear Pre-Release en GitHub con notas automaticas'
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: create-release
+  cancel-in-progress: false
+
+jobs:
+  validate-and-create-release:
+    name: Validate Commit & Create release/* Branch
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_branch: ${{ steps.version.outputs.release_branch }}
+      target_sha: ${{ steps.push_branch.outputs.target_sha }}
+      qa_tag: ${{ steps.version.outputs.qa_tag }}
+    steps:
+      - name: Verify run starts from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "ERROR: Ejecuta 'Create Release' desde la rama main (rama actual: ${GITHUB_REF})."
+          exit 1
+
+      - name: Checkout main (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve & validate version from package.json
+        id: version
+        env:
+          VERSION_BUMP: ${{ inputs.version_bump }}
+        run: |
+          CURRENT_VERSION=$(node -p "require('./package.json').version")
+          if ! [[ "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: La version en package.json ('$CURRENT_VERSION') debe seguir SemVer X.Y.Z (ej. 1.0.0)."
+            exit 1
+          fi
+
+          if [ "$VERSION_BUMP" != "use_package_json" ]; then
+            npm version "$VERSION_BUMP" --no-git-tag-version >/dev/null
+            NEXT_VERSION=$(node -p "require('./package.json').version")
+          else
+            NEXT_VERSION="$CURRENT_VERSION"
+          fi
+
+          RELEASE_BRANCH="release/${NEXT_VERSION}"
+          QA_TAG="v${NEXT_VERSION}-qa.${GITHUB_RUN_NUMBER}"
+
+          if git ls-remote --exit-code --heads origin "$RELEASE_BRANCH" >/dev/null 2>&1; then
+            echo "ERROR: La rama '${RELEASE_BRANCH}' ya existe en origin. Sube la version en package.json o elige bump patch/minor/major."
+            exit 1
+          fi
+
+          echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "release_branch=${RELEASE_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "qa_tag=${QA_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Version validada: ${NEXT_VERSION} -> rama ${RELEASE_BRANCH}"
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --include=dev
+          fi
+
+      - name: Validate commit (TypeScript typecheck)
+        run: npm run lint
+
+      - name: Validate QA production build
+        env:
+          VITE_APP_ENV: qa
+          VITE_SUBDOMAIN_SUFFIX: -qa
+          VITE_ENABLE_MOCKS: 'false'
+          APP_RELEASE_TAG: v${{ steps.version.outputs.version }}
+        run: npm run build
+
+      - name: Create and push release branch
+        id: push_branch
+        env:
+          RELEASE_BRANCH: ${{ steps.version.outputs.release_branch }}
+          NEXT_VERSION: ${{ steps.version.outputs.version }}
+          VERSION_BUMP: ${{ inputs.version_bump }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "${RELEASE_BRANCH}"
+
+          if [ "$VERSION_BUMP" != "use_package_json" ]; then
+            git add package.json
+            if [ -f package-lock.json ]; then
+              git add package-lock.json
+            fi
+            git commit -m "chore(release): prepare ${RELEASE_BRANCH} (v${NEXT_VERSION})"
+          fi
+
+          TARGET_SHA="$(git rev-parse HEAD)"
+          git push -u origin "${RELEASE_BRANCH}"
+
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Rama ${RELEASE_BRANCH} creada en commit ${TARGET_SHA}"
+
+      - name: Create GitHub QA Pre-Release (optional)
+        if: inputs.create_github_prerelease == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QA_TAG: ${{ steps.version.outputs.qa_tag }}
+          RELEASE_BRANCH: ${{ steps.version.outputs.release_branch }}
+          NEXT_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "${QA_TAG}" \
+            --target "${RELEASE_BRANCH}" \
+            --title "QA Release ${NEXT_VERSION} (${QA_TAG})" \
+            --prerelease \
+            --generate-notes
+
+  deploy-qa:
+    name: Deploy Release to Render QA
+    needs: validate-and-create-release
+    if: inputs.deploy_to_qa == true
+    runs-on: ubuntu-latest
+    environment:
+      name: qa
+      url: ${{ vars.QA_BASE_URL || 'https://pulsecheck-qa.onrender.com' }}
+    steps:
+      - name: Trigger Render QA Deploy for exact release commit SHA
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_QA_SERVICE_ID: ${{ secrets.RENDER_QA_SERVICE_ID }}
+          RENDER_QA_DEPLOY_HOOK_URL: ${{ secrets.RENDER_QA_DEPLOY_HOOK_URL }}
+          TARGET_SHA: ${{ needs.validate-and-create-release.outputs.target_sha }}
+          RELEASE_BRANCH: ${{ needs.validate-and-create-release.outputs.release_branch }}
+        run: |
+          echo "Desplegando ${RELEASE_BRANCH} (${TARGET_SHA}) en Render QA..."
+
+          if [ -n "$RENDER_API_KEY" ] && [ -n "$RENDER_QA_SERVICE_ID" ]; then
+            curl --fail-with-body -sS -X POST \
+              "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}/deploys" \
+              -H "Authorization: Bearer ${RENDER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "{\"commitId\":\"${TARGET_SHA}\"}"
+          elif [ -n "$RENDER_QA_DEPLOY_HOOK_URL" ]; then
+            if [[ "$RENDER_QA_DEPLOY_HOOK_URL" == *"?"* ]]; then
+              HOOK_URL="${RENDER_QA_DEPLOY_HOOK_URL}&ref=${TARGET_SHA}"
+            else
+              HOOK_URL="${RENDER_QA_DEPLOY_HOOK_URL}?ref=${TARGET_SHA}"
+            fi
+            curl --fail-with-body -sS -X POST "${HOOK_URL}"
+          else
+            echo "ERROR: Configura RENDER_QA_DEPLOY_HOOK_URL (o RENDER_API_KEY + RENDER_QA_SERVICE_ID) en GitHub Secrets."
+            exit 1
+          fi
+
+      - name: Verify QA health endpoint (optional)
+        if: vars.QA_BASE_URL != ''
+        env:
+          QA_BASE_URL: ${{ vars.QA_BASE_URL }}
+        run: |
+          echo "Esperando arranque de Render QA..."
+          sleep 25
+          curl --fail -sS "${QA_BASE_URL%/}/api/health"

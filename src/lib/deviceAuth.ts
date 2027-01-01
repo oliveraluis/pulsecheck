@@ -676,6 +676,8 @@ export async function verifyServerLoginOtp(params: {
 export interface OwnerAuthStatus {
   configured: boolean;
   source: 'env_hash' | 'env_key' | 'bootstrapped' | 'unconfigured';
+  backupConfigured?: boolean;
+  backupEmailConfigured?: boolean;
   env: string;
   isDev: boolean;
   otpDeliveryMode: 'dev_preview' | 'email_resend' | 'email_unconfigured';
@@ -697,8 +699,11 @@ export type OwnerBootstrapResult =
       ok: true;
       privateKey: string;
       keyHash: string;
+      backupKey: string;
+      backupKeyHash: string;
       createdAtIso: string;
       ownerEmail: string;
+      backupEmailConfigured: boolean;
     }
   | { ok: false; error: string };
 
@@ -712,22 +717,28 @@ export async function bootstrapOwnerPrivateKey(email: string): Promise<OwnerBoot
     const data = (await res.json().catch(() => ({}))) as {
       privateKey?: string;
       keyHash?: string;
+      backupKey?: string;
+      backupKeyHash?: string;
       createdAtIso?: string;
       ownerEmail?: string;
+      backupEmailConfigured?: boolean;
       error?: string;
     };
-    if (!res.ok || !data.privateKey || !data.keyHash) {
-      return { ok: false, error: data.error || 'No se pudo inicializar la llave privada.' };
+    if (!res.ok || !data.privateKey || !data.keyHash || !data.backupKey || !data.backupKeyHash) {
+      return { ok: false, error: data.error || 'No se pudo inicializar las llaves privadas.' };
     }
     return {
       ok: true,
       privateKey: data.privateKey,
       keyHash: data.keyHash,
+      backupKey: data.backupKey,
+      backupKeyHash: data.backupKeyHash,
       createdAtIso: data.createdAtIso || new Date().toISOString(),
       ownerEmail: data.ownerEmail || email,
+      backupEmailConfigured: Boolean(data.backupEmailConfigured),
     };
   } catch {
-    return { ok: false, error: 'Error de conexión al generar la llave privada.' };
+    return { ok: false, error: 'Error de conexión al generar las llaves privadas.' };
   }
 }
 
@@ -766,7 +777,14 @@ export async function requestOwner2FAChallenge(params: {
 }
 
 export type Owner2FAVerifyResult =
-  | { ok: true; ownerToken: string; expiresAtIso: string }
+  | {
+      ok: true;
+      ownerToken: string;
+      ownerEmail: string;
+      accountType: 'primary' | 'backup';
+      revokedPreviousSessions: number;
+      expiresAtIso: string;
+    }
   | { ok: false; error: string; remainingAttempts?: number };
 
 export async function verifyOwner2FA(params: {
@@ -782,6 +800,9 @@ export async function verifyOwner2FA(params: {
     const data = (await res.json().catch(() => ({}))) as {
       verified?: boolean;
       ownerToken?: string;
+      ownerEmail?: string;
+      accountType?: 'primary' | 'backup';
+      revokedPreviousSessions?: number;
       expiresAtIso?: string;
       error?: string;
       remainingAttempts?: number;
@@ -796,9 +817,36 @@ export async function verifyOwner2FA(params: {
     return {
       ok: true,
       ownerToken: data.ownerToken,
+      ownerEmail: data.ownerEmail || '',
+      accountType: data.accountType === 'backup' ? 'backup' : 'primary',
+      revokedPreviousSessions: data.revokedPreviousSessions || 0,
       expiresAtIso: data.expiresAtIso || new Date().toISOString(),
     };
   } catch {
     return { ok: false, error: 'Error de conexión al validar el código 2FA.' };
+  }
+}
+
+export async function revokeAllOwnerSessions(
+  ownerToken: string
+): Promise<{ ok: boolean; revokedSessions?: number; error?: string }> {
+  try {
+    const res = await fetch('/api/auth/owner/revoke-all', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+      },
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      revokedSessions?: number;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'No se pudieron revocar las sesiones.' };
+    }
+    return { ok: true, revokedSessions: data.revokedSessions || 0 };
+  } catch {
+    return { ok: false, error: 'Error de conexión al revocar sesiones.' };
   }
 }

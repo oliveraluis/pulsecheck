@@ -1,13 +1,15 @@
-name: Deploy QA (release/* branches)
+name: Deploy QA (release/* branches & QA GitHub Releases)
 
 on:
   push:
     branches:
       - 'release/**'
+  release:
+    types: [prereleased, published]
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Branch or commit SHA to deploy to QA'
+        description: 'Branch, tag, or commit SHA to deploy to QA (default: current ref)'
         required: false
         default: ''
 
@@ -21,21 +23,42 @@ concurrency:
 jobs:
   validate:
     name: Validate QA Release Build
+    # On GitHub Releases, only trigger QA for pre-releases or tags containing "qa"/"rc"
+    if: >-
+      github.event_name != 'release' ||
+      github.event.release.prerelease == true ||
+      contains(github.event.release.tag_name, 'qa') ||
+      contains(github.event.release.tag_name, 'rc')
     runs-on: ubuntu-latest
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+      release_ref: ${{ steps.resolve.outputs.release_ref }}
     steps:
       - name: Checkout release ref
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          ref: ${{ inputs.ref || github.event.release.tag_name || github.sha }}
+
+      - name: Resolve target commit SHA
+        id: resolve
+        run: |
+          TARGET_SHA="$(git rev-parse HEAD)"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Validating QA release ref ${GITHUB_REF_NAME} (${TARGET_SHA})"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --include=dev
+          fi
 
       - name: TypeScript typecheck
         run: npm run lint
@@ -44,6 +67,7 @@ jobs:
         env:
           VITE_APP_ENV: qa
           VITE_SUBDOMAIN_SUFFIX: -qa
+          VITE_ENABLE_MOCKS: 'false'
         run: npm run build
 
   deploy-qa:
@@ -54,19 +78,15 @@ jobs:
       name: qa
       url: ${{ vars.QA_BASE_URL || 'https://pulsecheck-qa.onrender.com' }}
     steps:
-      - name: Resolve target commit SHA
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-
       - name: Trigger Render QA Deploy for exact commit SHA
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           RENDER_QA_SERVICE_ID: ${{ secrets.RENDER_QA_SERVICE_ID }}
           RENDER_QA_DEPLOY_HOOK_URL: ${{ secrets.RENDER_QA_DEPLOY_HOOK_URL }}
+          TARGET_SHA: ${{ needs.validate.outputs.target_sha }}
+          RELEASE_REF: ${{ needs.validate.outputs.release_ref }}
         run: |
-          TARGET_SHA="$(git rev-parse HEAD)"
-          echo "Deploying commit ${TARGET_SHA} from ${GITHUB_REF_NAME} to Render QA..."
+          echo "Deploying commit ${TARGET_SHA} (${RELEASE_REF}) to Render QA..."
 
           if [ -n "$RENDER_API_KEY" ] && [ -n "$RENDER_QA_SERVICE_ID" ]; then
             curl --fail-with-body -sS -X POST \
@@ -75,9 +95,14 @@ jobs:
               -H "Content-Type: application/json" \
               -d "{\"commitId\":\"${TARGET_SHA}\"}"
           elif [ -n "$RENDER_QA_DEPLOY_HOOK_URL" ]; then
-            curl --fail-with-body -sS -X POST "${RENDER_QA_DEPLOY_HOOK_URL}&ref=${TARGET_SHA}"
+            if [[ "$RENDER_QA_DEPLOY_HOOK_URL" == *"?"* ]]; then
+              HOOK_URL="${RENDER_QA_DEPLOY_HOOK_URL}&ref=${TARGET_SHA}"
+            else
+              HOOK_URL="${RENDER_QA_DEPLOY_HOOK_URL}?ref=${TARGET_SHA}"
+            fi
+            curl --fail-with-body -sS -X POST "${HOOK_URL}"
           else
-            echo "ERROR: Configure RENDER_API_KEY + RENDER_QA_SERVICE_ID (or RENDER_QA_DEPLOY_HOOK_URL) in GitHub Secrets."
+            echo "ERROR: Configure RENDER_QA_DEPLOY_HOOK_URL (or RENDER_API_KEY + RENDER_QA_SERVICE_ID) in GitHub Secrets."
             exit 1
           fi
 
@@ -87,5 +112,5 @@ jobs:
           QA_BASE_URL: ${{ vars.QA_BASE_URL }}
         run: |
           echo "Waiting for Render QA rollout..."
-          sleep 20
+          sleep 25
           curl --fail -sS "${QA_BASE_URL%/}/api/health"

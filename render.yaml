@@ -50,7 +50,7 @@ services:
       - key: VITE_SUBDOMAIN_SUFFIX
         value: -qa
       - key: VITE_ENABLE_MOCKS
-        value: "true"
+        value: "false"
 
   - type: web
     name: pulsecheck-prod
@@ -138,7 +138,11 @@ envVarGroups:
         sync: false
       - key: PLATFORM_OWNER_EMAIL
         sync: false
-      - key: PLATFORM_OWNER_MASTER_KEY
+      - key: PLATFORM_OWNER_KEY_HASH
+        sync: false
+      - key: PLATFORM_OWNER_BACKUP_EMAIL
+        sync: false
+      - key: PLATFORM_OWNER_BACKUP_KEY_HASH
         sync: false
 
   - name: pulsecheck-prod-env
@@ -175,5 +179,9 @@ envVarGroups:
         sync: false
       - key: PLATFORM_OWNER_EMAIL
         sync: false
-      - key: PLATFORM_OWNER_MASTER_KEY
+      - key: PLATFORM_OWNER_KEY_HASH
+        sync: false
+      - key: PLATFORM_OWNER_BACKUP_EMAIL
+        sync: false
+      - key: PLATFORM_OWNER_BACKUP_KEY_HASH
         sync: false

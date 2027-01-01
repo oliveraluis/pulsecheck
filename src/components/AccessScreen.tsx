@@ -122,13 +122,16 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
   // Platform Owner 2FA state (Private Key + OTP; NEVER stored in localStorage)
   const [ownerStatus, setOwnerStatus] = useState<OwnerAuthStatus | null>(null);
   const [loadingOwnerStatus, setLoadingOwnerStatus] = useState(false);
+  const [ownerEmailInput, setOwnerEmailInput] = useState('');
   const [ownerPrivateKeyInput, setOwnerPrivateKeyInput] = useState('');
   const [bootstrappedKey, setBootstrappedKey] = useState<{
     privateKey: string;
     keyHash: string;
+    backupKey: string;
+    backupKeyHash: string;
     createdAtIso: string;
   } | null>(null);
-  const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<'primary' | 'backup' | null>(null);
 
   const isDevQuickAllowed = APP_CONFIG.isDevelopment && APP_CONFIG.enableMocks;
 
@@ -275,19 +278,9 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       return;
     }
 
-    // 1. PulseCheck Platform Owner (Hardened 2FA: Private Key + Server OTP)
+    // 1. PulseCheck Platform Owner (Hardened 2FA: Primary or Backup Email + Private Key + Server OTP)
     if (raw === PLATFORM_OWNER_EMAIL.toLowerCase()) {
-      setPendingUser(null);
-      setOwnerPrivateKeyInput('');
-      setBootstrappedKey(null);
-      setChallengeId('');
-      setPreviewOtpCode('');
-      setOtpInput('');
-      setStep('owner_key');
-      setLoadingOwnerStatus(true);
-      const st = await fetchOwnerAuthStatus();
-      setOwnerStatus(st);
-      setLoadingOwnerStatus(false);
+      await openOwner2FAFlow(raw);
       return;
     }
 
@@ -445,11 +438,32 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     onOtpAuthenticated(buildSessionForPending(pendingUser));
   };
 
-  // --- Platform Owner 2FA Handlers ---
+  // --- Platform Owner 2FA Handlers (Primary + Break-Glass Backup) ---
+  const openOwner2FAFlow = async (prefillEmail?: string) => {
+    setError('');
+    setPendingUser(null);
+    setOwnerEmailInput((prefillEmail || identifier).trim().toLowerCase());
+    setOwnerPrivateKeyInput('');
+    setBootstrappedKey(null);
+    setChallengeId('');
+    setPreviewOtpCode('');
+    setOtpInput('');
+    setStep('owner_key');
+    setLoadingOwnerStatus(true);
+    const st = await fetchOwnerAuthStatus();
+    setOwnerStatus(st);
+    setLoadingOwnerStatus(false);
+  };
+
   const handleBootstrapOwnerKey = async () => {
+    const targetEmail = ownerEmailInput.trim().toLowerCase();
+    if (!targetEmail || !targetEmail.includes('@')) {
+      setError('Ingresa el correo propietario configurado en PLATFORM_OWNER_EMAIL antes de generar las llaves.');
+      return;
+    }
     setBusy(true);
     setError('');
-    const res = await bootstrapOwnerPrivateKey(PLATFORM_OWNER_EMAIL);
+    const res = await bootstrapOwnerPrivateKey(targetEmail);
     setBusy(false);
     if (!res.ok) {
       setError(res.error);
@@ -458,6 +472,8 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     setBootstrappedKey({
       privateKey: res.privateKey,
       keyHash: res.keyHash,
+      backupKey: res.backupKey,
+      backupKeyHash: res.backupKeyHash,
       createdAtIso: res.createdAtIso,
     });
     setOwnerPrivateKeyInput(res.privateKey);
@@ -465,56 +481,89 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     if (st) setOwnerStatus(st);
   };
 
-  const handleCopyBootstrappedKey = async () => {
+  const handleCopyBootstrappedKey = async (kind: 'primary' | 'backup') => {
     if (!bootstrappedKey) return;
+    const value = kind === 'primary' ? bootstrappedKey.privateKey : bootstrappedKey.backupKey;
     try {
-      await navigator.clipboard.writeText(bootstrappedKey.privateKey);
-      setCopiedKey(true);
-      window.setTimeout(() => setCopiedKey(false), 2000);
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(kind);
+      window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setError('No se pudo copiar al portapapeles. Usa “Descargar archivo .key”.');
+      setError('No se pudo copiar al portapapeles. Usa los botones de descarga.');
     }
   };
 
-  const handleDownloadOwnerKeyFile = () => {
-    if (!bootstrappedKey) return;
-    const content = [
-      '# PulseCheck — Llave Privada Maestra (CONFIDENCIAL)',
-      `# Generada: ${bootstrappedKey.createdAtIso}`,
-      `# Correo propietario: ${PLATFORM_OWNER_EMAIL}`,
-      '#',
-      '# 1) Guarda este archivo en tu gestor de contraseñas (1Password / Bitwarden) o bóveda cifrada.',
-      '# 2) Configura PLATFORM_OWNER_MASTER_KEY (o PLATFORM_OWNER_KEY_HASH) en Render Secrets.',
-      '# 3) Elimina este archivo de la carpeta Descargas luego de resguardarlo.',
-      '',
-      `PLATFORM_OWNER_EMAIL=${PLATFORM_OWNER_EMAIL}`,
-      `PLATFORM_OWNER_MASTER_KEY=${bootstrappedKey.privateKey}`,
-      `PLATFORM_OWNER_KEY_HASH=${bootstrappedKey.keyHash}`,
-      '',
-    ].join('\n');
-
+  const triggerTextDownload = (content: string, filename: string) => {
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `pulsecheck-owner-master.key`;
+    link.download = filename;
     document.body.appendChild(link);
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  const handleDownloadOwnerKeyFile = (kind: 'primary' | 'backup') => {
+    if (!bootstrappedKey) return;
+    const emailLabel = ownerEmailInput.trim().toLowerCase() || PLATFORM_OWNER_EMAIL;
+    if (kind === 'primary') {
+      const content = [
+        '# PulseCheck — Llave Privada Principal (CONFIDENCIAL · USO DIARIO)',
+        `# Generada: ${bootstrappedKey.createdAtIso}`,
+        `# Correo principal: ${emailLabel}`,
+        '#',
+        '# 1) Guarda PRIVATE_KEY en tu gestor de contraseñas (1Password / Bitwarden).',
+        '# 2) Pega PLATFORM_OWNER_KEY_HASH (solo el hash scrypt) en Render Secrets.',
+        '# 3) Borra este archivo de Descargas luego de resguardarlo.',
+        '',
+        `PLATFORM_OWNER_EMAIL=${emailLabel}`,
+        `# Llave para ingresar al Backoffice (NO subir a Render si usas el hash):`,
+        `PRIVATE_KEY=${bootstrappedKey.privateKey}`,
+        `# Variable recomendada para Render Secrets:`,
+        `PLATFORM_OWNER_KEY_HASH=${bootstrappedKey.keyHash}`,
+        '',
+      ].join('\n');
+      triggerTextDownload(content, 'pulsecheck-owner-primary.key');
+      return;
+    }
+
+    const backupContent = [
+      '# PulseCheck — Llave de Emergencia / Backup (CONFIDENCIAL · SOLO OFFLINE)',
+      `# Generada: ${bootstrappedKey.createdAtIso}`,
+      '#',
+      '# 1) Guárdala SEPARADA de tu llave principal (USB cifrada, caja fuerte o copia impresa).',
+      '# 2) Configura PLATFORM_OWNER_BACKUP_EMAIL (otro correo en otro proveedor) y PLATFORM_OWNER_BACKUP_KEY_HASH en Render Secrets.',
+      '# 3) Al ingresar con esta llave de emergencia se revocan automáticamente todas las sesiones previas.',
+      '# 4) Borra este archivo de Descargas luego de resguardarlo.',
+      '',
+      'PLATFORM_OWNER_BACKUP_EMAIL=tu_correo_de_respaldo@otroproveedor.com',
+      '# Llave de emergencia para recuperar el Backoffice:',
+      `BACKUP_RECOVERY_KEY=${bootstrappedKey.backupKey}`,
+      '# Variable recomendada para Render Secrets:',
+      `PLATFORM_OWNER_BACKUP_KEY_HASH=${bootstrappedKey.backupKeyHash}`,
+      '',
+    ].join('\n');
+    triggerTextDownload(backupContent, 'pulsecheck-owner-backup.key');
+  };
+
   const handleOwnerKeySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    const targetEmail = ownerEmailInput.trim().toLowerCase();
     const key = ownerPrivateKeyInput.trim();
+    if (!targetEmail || !targetEmail.includes('@')) {
+      setError('Ingresa tu correo de propietario (principal o de respaldo).');
+      return;
+    }
     if (key.length < 16) {
-      setError('Ingresa tu llave privada maestra completa (mínimo 16 caracteres).');
+      setError('Ingresa tu llave privada completa (mínimo 16 caracteres).');
       return;
     }
     setBusy(true);
     const res = await requestOwner2FAChallenge({
-      email: PLATFORM_OWNER_EMAIL,
+      email: targetEmail,
       privateKey: key,
     });
     setBusy(false);
@@ -548,12 +597,16 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       return;
     }
     setPreviewOtpCode('');
+    const resolvedEmail = res.ownerEmail || ownerEmailInput.trim().toLowerCase() || PLATFORM_OWNER_EMAIL;
     onOtpAuthenticated(
       {
         kind: 'platform_owner',
         tenantId: activeTenant.id,
-        email: PLATFORM_OWNER_EMAIL,
-        displayName: 'Dueño SaaS (Backoffice)',
+        email: resolvedEmail,
+        displayName:
+          res.accountType === 'backup'
+            ? 'Dueño SaaS (Acceso Respaldo)'
+            : 'Dueño SaaS (Backoffice)',
         anonymizedId: 'PLATFORM-OWNER',
         isPlatformOwner: true,
         isMasterAdmin: true,
@@ -570,7 +623,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     onOtpAuthenticated({
       kind: 'platform_owner',
       tenantId: activeTenant.id,
-      email: PLATFORM_OWNER_EMAIL,
+      email: ownerEmailInput.trim().toLowerCase() || PLATFORM_OWNER_EMAIL,
       displayName: 'Dueño SaaS (Backoffice DEV)',
       anonymizedId: 'PLATFORM-OWNER',
       isPlatformOwner: true,
@@ -587,6 +640,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     setOtpInput('');
     setPreviewOtpCode('');
     setChallengeId('');
+    setOwnerEmailInput('');
     setOwnerPrivateKeyInput('');
     setBootstrappedKey(null);
   };
@@ -848,10 +902,21 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                 )}
                 Ingresar con Google (Firestore)
               </button>
+
+              <div className="pt-2 text-center">
+                <button
+                  type="button"
+                  onClick={() => void openOwner2FAFlow()}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#0052CC] dark:hover:text-[#579DFF] transition-colors"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  Acceso Backoffice SaaS (Propietario / Respaldo 2FA)
+                </button>
+              </div>
             </form>
           )}
 
-          {/* STEP 2A: PLATFORM OWNER 2FA — FACTOR 1 (PRIVATE MASTER KEY + ONE-TIME BOOTSTRAP) */}
+          {/* STEP 2A: PLATFORM OWNER 2FA — FACTOR 1 (PRIMARY OR BACKUP KEY + ONE-TIME BOOTSTRAP) */}
           {step === 'owner_key' && (
             <div className="mt-6 space-y-4">
               <button
@@ -866,21 +931,42 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
               {loadingOwnerStatus ? (
                 <div className="py-8 flex items-center justify-center gap-2 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
                   <Loader2 className="h-4 w-4 animate-spin text-[#0052CC] dark:text-[#579DFF]" />
-                  Verificando configuración de llave maestra…
+                  Verificando configuración de llaves maestras…
                 </div>
               ) : ownerStatus && !ownerStatus.configured && !bootstrappedKey ? (
                 <div className="space-y-4">
                   <div className="rounded-lg border border-[#0052CC]/30 dark:border-[#579DFF]/40 bg-[#F4F5F7] dark:bg-[#1D2125] p-4 space-y-2">
                     <p className="text-xs font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                      Inicialización única de Llave Privada Maestra
+                      Inicialización única de Llave Principal + Llave de Emergencia
                     </p>
                     <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
-                      Este entorno aún no tiene configurada la variable{' '}
+                      Este entorno aún no tiene configurada{' '}
                       <span className="font-mono text-[#172B4D] dark:text-[#B6C2CF]">
-                        PLATFORM_OWNER_MASTER_KEY
+                        PLATFORM_OWNER_KEY_HASH
                       </span>
-                      . Genera tu llave criptográfica de 256 bits una sola vez, guárdala en tu gestor de contraseñas (1Password / Bitwarden) y pégala en Render Secrets.
+                      . Al inicializar se generan dos llaves independientes de 256 bits: una principal para uso diario y otra de respaldo offline por si pierdes acceso a tu cuenta principal.
                     </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="owner-bootstrap-email"
+                      className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
+                    >
+                      Correo maestro configurado en Render (PLATFORM_OWNER_EMAIL)
+                    </label>
+                    <input
+                      id="owner-bootstrap-email"
+                      type="email"
+                      required
+                      value={ownerEmailInput}
+                      onChange={(e) => {
+                        setOwnerEmailInput(e.target.value);
+                        setError('');
+                      }}
+                      placeholder="tu_correo@dominio.com"
+                      className="mt-1.5 w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#B6C2CF] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B] min-h-[46px]"
+                    />
                   </div>
 
                   {error && (
@@ -896,7 +982,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                     className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] min-h-[48px] disabled:opacity-60"
                   >
                     {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
-                    Generar llave privada maestra (256-bit)
+                    Generar par de llaves (Principal + Respaldo)
                   </button>
 
                   {isDevQuickAllowed && (
@@ -911,38 +997,84 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                 </div>
               ) : bootstrappedKey ? (
                 <div className="space-y-4">
-                  <div className="rounded-lg border border-[#FF991F]/50 bg-[#FF991F]/5 dark:bg-[#F5CD47]/10 p-4 space-y-2.5">
+                  <div className="rounded-lg border border-[#FF991F]/50 bg-[#FF991F]/5 dark:bg-[#F5CD47]/10 p-4 space-y-3">
                     <p className="text-xs font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                      Guarda tu llave privada ahora (no volverá a mostrarse)
+                      Guarda ambas llaves ahora (no volverán a mostrarse)
                     </p>
-                    <p className="font-mono text-[11px] break-all rounded-md bg-[#FFFFFF] dark:bg-[#1D2125] border border-[#DFE1E6] dark:border-[#38414A] p-2.5 text-[#172B4D] dark:text-[#B6C2CF] select-all">
-                      {bootstrappedKey.privateKey}
-                    </p>
-                    <p className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
-                      El servidor solo almacena su hash <span className="font-mono">scrypt</span>. Para que persista entre reinicios en QA/Producción, guárdala en 1Password/Bitwarden y configúrala en Render como{' '}
-                      <span className="font-mono text-[#172B4D] dark:text-[#B6C2CF]">
-                        PLATFORM_OWNER_MASTER_KEY
-                      </span>
-                      .
-                    </p>
-                    <div className="grid grid-cols-2 gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={handleCopyBootstrappedKey}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] min-h-[40px]"
-                      >
-                        {copiedKey ? <Check className="h-3.5 w-3.5 text-[#00875A]" /> : <Copy className="h-3.5 w-3.5" />}
-                        {copiedKey ? 'Copiada' : 'Copiar llave'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleDownloadOwnerKeyFile}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] min-h-[40px]"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Descargar .key
-                      </button>
+
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                        1. Llave Principal (uso diario — guardar en 1Password / Bitwarden)
+                      </p>
+                      <p className="font-mono text-[11px] break-all rounded-md bg-[#FFFFFF] dark:bg-[#1D2125] border border-[#DFE1E6] dark:border-[#38414A] p-2 text-[#172B4D] dark:text-[#B6C2CF] select-all">
+                        {bootstrappedKey.privateKey}
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyBootstrappedKey('primary')}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] min-h-[38px]"
+                        >
+                          {copiedKey === 'primary' ? (
+                            <Check className="h-3.5 w-3.5 text-[#00875A]" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          {copiedKey === 'primary' ? 'Copiada' : 'Copiar principal'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadOwnerKeyFile('primary')}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] min-h-[38px]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Descargar .key
+                        </button>
+                      </div>
                     </div>
+
+                    <div className="border-t border-[#DFE1E6] dark:border-[#38414A] pt-3 space-y-1.5">
+                      <p className="text-[11px] font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                        2. Llave de Emergencia / Backup (guardar offline en bóveda o caja fuerte)
+                      </p>
+                      <p className="font-mono text-[11px] break-all rounded-md bg-[#FFFFFF] dark:bg-[#1D2125] border border-[#DFE1E6] dark:border-[#38414A] p-2 text-[#172B4D] dark:text-[#B6C2CF] select-all">
+                        {bootstrappedKey.backupKey}
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyBootstrappedKey('backup')}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] min-h-[38px]"
+                        >
+                          {copiedKey === 'backup' ? (
+                            <Check className="h-3.5 w-3.5 text-[#00875A]" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          {copiedKey === 'backup' ? 'Copiada' : 'Copiar respaldo'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadOwnerKeyFile('backup')}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] min-h-[38px]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Descargar backup
+                        </button>
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
+                      En Render pega únicamente los hashes{' '}
+                      <span className="font-mono text-[#172B4D] dark:text-[#B6C2CF]">
+                        PLATFORM_OWNER_KEY_HASH
+                      </span>{' '}
+                      y{' '}
+                      <span className="font-mono text-[#172B4D] dark:text-[#B6C2CF]">
+                        PLATFORM_OWNER_BACKUP_KEY_HASH
+                      </span>{' '}
+                      incluidos dentro de cada archivo descargado.
+                    </p>
                   </div>
 
                   {error && (
@@ -958,7 +1090,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                       className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] min-h-[48px] disabled:opacity-60"
                     >
                       {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
-                      Ya la guardé · Enviar OTP (Paso 2/2)
+                      Ya las guardé · Enviar OTP (Paso 2/2)
                     </button>
                   </form>
                 </div>
@@ -966,11 +1098,33 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                 <form onSubmit={handleOwnerKeySubmit} className="space-y-4">
                   <div>
                     <p className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                      Factor 1 de 2: Llave Privada Maestra
+                      Factor 1 de 2: Credencial Propietario SaaS
                     </p>
                     <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
-                      Ingresa tu token privado ({PLATFORM_OWNER_EMAIL}). Al validarlo enviaremos el código OTP de 6 dígitos.
+                      Ingresa tu correo maestro (principal o de respaldo) y su llave privada. Si usas la cuenta de respaldo, se revocarán automáticamente todas las sesiones previas.
                     </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="owner-email-input"
+                      className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
+                    >
+                      Correo propietario (principal o respaldo)
+                    </label>
+                    <input
+                      id="owner-email-input"
+                      type="email"
+                      autoComplete="username"
+                      required
+                      value={ownerEmailInput}
+                      onChange={(e) => {
+                        setOwnerEmailInput(e.target.value);
+                        setError('');
+                      }}
+                      placeholder="owner@pulsecheck.pe"
+                      className="mt-1.5 w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#B6C2CF] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B] min-h-[46px]"
+                    />
                   </div>
 
                   <div>
@@ -978,20 +1132,19 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                       htmlFor="owner-private-key"
                       className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
                     >
-                      Llave privada maestra
+                      Llave privada maestra o de emergencia
                     </label>
                     <input
                       id="owner-private-key"
                       type="password"
                       autoComplete="off"
                       required
-                      autoFocus
                       value={ownerPrivateKeyInput}
                       onChange={(e) => {
                         setOwnerPrivateKeyInput(e.target.value);
                         setError('');
                       }}
-                      placeholder="pc_pk_..."
+                      placeholder="pc_pk_... o pc_bk_..."
                       className="mt-1.5 w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3.5 py-2.5 font-mono text-xs text-[#172B4D] dark:text-[#B6C2CF] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B] min-h-[46px]"
                     />
                   </div>
@@ -1004,7 +1157,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
 
                   <button
                     type="submit"
-                    disabled={busy || ownerPrivateKeyInput.trim().length < 16}
+                    disabled={busy || ownerPrivateKeyInput.trim().length < 16 || !ownerEmailInput.includes('@')}
                     className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] min-h-[48px] disabled:opacity-50"
                   >
                     {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
