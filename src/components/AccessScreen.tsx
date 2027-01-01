@@ -31,6 +31,7 @@ import {
   type OwnerAuthStatus,
   type TrustedDeviceRecord,
 } from '../lib/deviceAuth';
+import { resolveCrossDeviceUser } from '../lib/firestoreService';
 import { lookupIdentifierHash } from '../lib/piiCrypto';
 import { tenantSubdomainUrl } from '../lib/tenantSeed';
 import {
@@ -39,6 +40,7 @@ import {
   LEADER2_DEMO_EMAIL,
   MASTER_ADMIN_EMAIL,
   PLATFORM_OWNER_EMAIL,
+  type AccessIndexEntry,
   type ConsultoraTenant,
   type EmployeeRecord,
   type OtpChannel,
@@ -54,6 +56,8 @@ interface AccessScreenProps {
   tenants: ConsultoraTenant[];
   activeTenant: ConsultoraTenant;
   onSelectTenant: (tenantId: string) => void;
+  onResolvedRemoteUser?: (entry: AccessIndexEntry) => ConsultoraTenant;
+  initialIdentifier?: string;
   directory: EmployeeRecord[];
   signingInGoogle: boolean;
   googleError: string;
@@ -67,11 +71,15 @@ type AccessStep = 'identify' | 'channel' | 'otp' | 'owner_key' | 'owner_otp';
 interface PendingIdentity {
   role: 'master' | 'hr' | 'leader1' | 'leader2' | 'staff_hr' | 'staff_leader' | 'employee';
   email: string;
+  emailEnc?: string;
+  emailMasked?: string;
   userKey: string;
   displayName: string;
   phone?: string;
+  resolvedTenantId?: string;
   employee?: EmployeeRecord;
   staff?: TenantStaffAccount;
+  remoteEntry?: AccessIndexEntry;
 }
 
 function maskEmail(email: string): string {
@@ -93,6 +101,8 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
   tenants,
   activeTenant,
   onSelectTenant,
+  onResolvedRemoteUser,
+  initialIdentifier,
   directory,
   signingInGoogle,
   googleError,
@@ -100,7 +110,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
   onOtpAuthenticated,
   onBackHome,
 }) => {
-  const [identifier, setIdentifier] = useState('');
+  const [identifier, setIdentifier] = useState(initialIdentifier || '');
   const [step, setStep] = useState<AccessStep>('identify');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -136,6 +146,12 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
   const isDevQuickAllowed = APP_CONFIG.isDevelopment && APP_CONFIG.enableMocks;
 
   useEffect(() => {
+    if (initialIdentifier) {
+      setIdentifier(initialIdentifier);
+    }
+  }, [initialIdentifier]);
+
+  useEffect(() => {
     let active = true;
     void canUsePlatformPasskey().then((ok) => {
       if (active) setPasskeyAvailable(ok);
@@ -146,13 +162,18 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
   }, []);
 
   const buildSessionForPending = (target: PendingIdentity): OtpSession => {
+    const effectiveTenantId = target.resolvedTenantId || activeTenant.id;
+    const effectiveTenant = tenants.find((t) => t.id === effectiveTenantId) || activeTenant;
+
     if (target.role === 'master') {
       return {
         kind: 'master_otp',
-        tenantId: activeTenant.id,
-        email: activeTenant.managerEmail,
-        displayName: `${activeTenant.managerName} (Admin Maestro)`,
-        anonymizedId: `GER-${activeTenant.slug.toUpperCase().slice(0, 4)}`,
+        tenantId: effectiveTenantId,
+        email: target.email || effectiveTenant.managerEmail,
+        emailEnc: target.emailEnc,
+        displayName: `${target.displayName || effectiveTenant.managerName} (Admin Maestro)`,
+        anonymizedId:
+          target.remoteEntry?.anonymizedId || `GER-${effectiveTenant.slug.toUpperCase().slice(0, 4)}`,
         isPlatformOwner: false,
         isMasterAdmin: true,
         isAdmin: true,
@@ -160,13 +181,16 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         needsOnboarding: false,
       };
     }
-    if (target.role === 'staff_hr' && target.staff) {
+    if (target.role === 'staff_hr') {
+      const staff = target.staff;
       return {
         kind: 'hr_otp',
-        tenantId: activeTenant.id,
-        email: target.staff.email,
-        displayName: `${target.staff.fullName} (RR.HH.)`,
-        anonymizedId: `RRHH-${target.staff.id.slice(-4).toUpperCase()}`,
+        tenantId: effectiveTenantId,
+        email: staff?.email || target.email,
+        emailEnc: target.emailEnc,
+        displayName: `${staff?.fullName || target.displayName} (RR.HH.)`,
+        anonymizedId:
+          target.remoteEntry?.anonymizedId || `RRHH-${(staff?.id || '0001').slice(-4).toUpperCase()}`,
         isPlatformOwner: false,
         isMasterAdmin: false,
         isAdmin: true,
@@ -174,13 +198,16 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         needsOnboarding: false,
       };
     }
-    if (target.role === 'staff_leader' && target.staff) {
+    if (target.role === 'staff_leader') {
+      const staff = target.staff;
       return {
         kind: 'leader_otp',
-        tenantId: activeTenant.id,
-        email: target.staff.email,
-        displayName: `${target.staff.fullName} (Líder / PM)`,
-        anonymizedId: `LID-${target.staff.id.slice(-4).toUpperCase()}`,
+        tenantId: effectiveTenantId,
+        email: staff?.email || target.email,
+        emailEnc: target.emailEnc,
+        displayName: `${staff?.fullName || target.displayName} (Líder / PM)`,
+        anonymizedId:
+          target.remoteEntry?.anonymizedId || `LID-${(staff?.id || '0001').slice(-4).toUpperCase()}`,
         isPlatformOwner: false,
         isMasterAdmin: false,
         isAdmin: false,
@@ -191,10 +218,11 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     if (target.role === 'hr') {
       return {
         kind: 'hr_otp',
-        tenantId: activeTenant.id,
-        email: activeTenant.hrEmail || HR_ADMIN_EMAIL,
-        displayName: 'Recursos Humanos',
-        anonymizedId: 'RRHH-0001',
+        tenantId: effectiveTenantId,
+        email: target.email || effectiveTenant.hrEmail || HR_ADMIN_EMAIL,
+        emailEnc: target.emailEnc,
+        displayName: target.displayName || 'Recursos Humanos',
+        anonymizedId: target.remoteEntry?.anonymizedId || 'RRHH-0001',
         isPlatformOwner: false,
         isMasterAdmin: false,
         isAdmin: true,
@@ -205,7 +233,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     if (target.role === 'leader1') {
       return {
         kind: 'leader_otp',
-        tenantId: activeTenant.id,
+        tenantId: effectiveTenantId,
         email: LEADER_DEMO_EMAIL,
         displayName: 'Diego Paredes (Líder Técnico)',
         anonymizedId: 'LID-0102',
@@ -219,7 +247,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     if (target.role === 'leader2') {
       return {
         kind: 'leader_otp',
-        tenantId: activeTenant.id,
+        tenantId: effectiveTenantId,
         email: LEADER2_DEMO_EMAIL,
         displayName: 'Camila Mendoza (Líder Técnico)',
         anonymizedId: 'LID-0205',
@@ -230,19 +258,21 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         needsOnboarding: false,
       };
     }
-    const emp = target.employee!;
+    const emp = target.employee;
+    const remote = target.remoteEntry;
     return {
       kind: 'employee_otp',
-      tenantId: activeTenant.id,
-      email: emp.email,
-      displayName: emp.fullName,
-      employeeId: emp.id,
-      anonymizedId: emp.anonymizedId,
+      tenantId: effectiveTenantId,
+      email: emp?.email || target.email || remote?.emailMasked || '',
+      emailEnc: emp?.emailEnc || target.emailEnc || remote?.emailEnc,
+      displayName: emp?.fullName || target.displayName,
+      employeeId: emp?.id || remote?.employeeId || `emp_${remote?.anonymizedId || 'remote'}`,
+      anonymizedId: emp?.anonymizedId || remote?.anonymizedId || 'EMP-REMOTE',
       isPlatformOwner: false,
       isMasterAdmin: false,
       isAdmin: false,
       isLeader: false,
-      needsOnboarding: !emp.onboarded,
+      needsOnboarding: emp ? !emp.onboarded : !remote?.onboarded,
     };
   };
 
@@ -251,9 +281,10 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     setError('');
     setChannel(chosenChannel);
     const res = await requestServerLoginOtp({
-      tenantId: activeTenant.id,
+      tenantId: target.resolvedTenantId || activeTenant.id,
       userKey: target.userKey,
       email: target.email,
+      emailEnc: target.emailEnc,
       userName: target.displayName,
     });
     setBusy(false);
@@ -354,8 +385,9 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       };
     }
 
-    // 5. Collaborator directory lookup (blind index + fallback)
+    // 5. Collaborator local directory lookup (blind index + fallback)
     if (!resolved) {
+      setBusy(true);
       const cleanPhone = raw.replace(/\s+/g, '');
       const idHash = await lookupIdentifierHash(raw);
       const found = directory.find(
@@ -367,30 +399,127 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
           emp.phone.replace(/\s+/g, '') === cleanPhone
       );
 
-      if (!found) {
-        setError(
-          'Este usuario no figura en el padrón. Solo Recursos Humanos o el Admin Maestro puede habilitar tu acceso.'
-        );
-        return;
-      }
+      if (found) {
+        setBusy(false);
+        if (found.status === 'inactivo') {
+          setError('Tu cuenta se encuentra inactiva. Contacta a Recursos Humanos.');
+          return;
+        }
+        resolved = {
+          role: 'employee',
+          email: found.email.toLowerCase(),
+          emailEnc: found.emailEnc,
+          emailMasked: found.emailMasked,
+          userKey: found.email.toLowerCase(),
+          displayName: found.fullName,
+          phone: found.phone,
+          resolvedTenantId: activeTenant.id,
+          employee: found,
+        };
+      } else {
+        // 6. Cross-tenant local staff lookup (in case user entered on another consultora's portal)
+        const otherTenantStaff = tenants
+          .filter((t) => t.id !== activeTenant.id)
+          .map((t) => {
+            if (t.managerEmail && t.managerEmail.toLowerCase() === raw) {
+              return { tenant: t, kind: 'master' as const };
+            }
+            const staff = (t.staffAccounts || []).find((s) => s.email.trim().toLowerCase() === raw);
+            if (staff) return { tenant: t, kind: 'staff' as const, staff };
+            if (t.hrEmail && t.hrEmail.toLowerCase() === raw) {
+              return { tenant: t, kind: 'hr' as const };
+            }
+            return null;
+          })
+          .find(Boolean);
 
-      if (found.status === 'inactivo') {
-        setError('Tu cuenta se encuentra inactiva. Contacta a Recursos Humanos.');
-        return;
-      }
+        if (otherTenantStaff) {
+          setBusy(false);
+          onSelectTenant(otherTenantStaff.tenant.id);
+          if (otherTenantStaff.kind === 'master') {
+            resolved = {
+              role: 'master',
+              email: otherTenantStaff.tenant.managerEmail.toLowerCase(),
+              userKey: otherTenantStaff.tenant.managerEmail.toLowerCase(),
+              displayName: otherTenantStaff.tenant.managerName,
+              phone: otherTenantStaff.tenant.managerPhone,
+              resolvedTenantId: otherTenantStaff.tenant.id,
+            };
+          } else if (otherTenantStaff.kind === 'staff' && otherTenantStaff.staff) {
+            if (otherTenantStaff.staff.status === 'inactivo') {
+              setError('Tu cuenta de gestión está suspendida. Contacta al Admin Maestro de tu consultora.');
+              return;
+            }
+            resolved = {
+              role: otherTenantStaff.staff.role === 'rrhh' ? 'staff_hr' : 'staff_leader',
+              email: otherTenantStaff.staff.email.toLowerCase(),
+              userKey: otherTenantStaff.staff.email.toLowerCase(),
+              displayName: otherTenantStaff.staff.fullName,
+              phone: otherTenantStaff.staff.phone,
+              resolvedTenantId: otherTenantStaff.tenant.id,
+              staff: otherTenantStaff.staff,
+            };
+          } else {
+            const hrEmail = otherTenantStaff.tenant.hrEmail.toLowerCase();
+            resolved = {
+              role: 'hr',
+              email: hrEmail,
+              userKey: hrEmail,
+              displayName: 'Recursos Humanos',
+              resolvedTenantId: otherTenantStaff.tenant.id,
+            };
+          }
+        } else {
+          // 7. Cross-device zero-PII blind-index lookup (Firestore /accessIndex/{hash} + server cache)
+          const remoteRes = await resolveCrossDeviceUser(raw);
+          setBusy(false);
 
-      resolved = {
-        role: 'employee',
-        email: found.email.toLowerCase(),
-        userKey: found.email.toLowerCase(),
-        displayName: found.fullName,
-        phone: found.phone,
-        employee: found,
-      };
+          if (remoteRes.rateLimited) {
+            setError('Demasiados intentos de verificación. Espera un minuto e intenta nuevamente.');
+            return;
+          }
+
+          if (!remoteRes.entry) {
+            setError(
+              'Este usuario no figura en el padrón. Solo Recursos Humanos o el Admin Maestro puede habilitar tu acceso.'
+            );
+            return;
+          }
+
+          const entry = remoteRes.entry;
+          if (entry.status === 'inactivo') {
+            setError('Tu cuenta se encuentra inactiva. Contacta a Recursos Humanos o al Admin Maestro.');
+            return;
+          }
+
+          const hydratedTenant = onResolvedRemoteUser ? onResolvedRemoteUser(entry) : activeTenant;
+          const typedEmail = raw.includes('@') ? raw : '';
+          const mappedRole: PendingIdentity['role'] =
+            entry.role === 'master'
+              ? 'master'
+              : entry.role === 'rrhh'
+                ? 'staff_hr'
+                : entry.role === 'lider_pm'
+                  ? 'staff_leader'
+                  : 'employee';
+
+          resolved = {
+            role: mappedRole,
+            email: typedEmail || entry.emailMasked || '',
+            emailEnc: entry.emailEnc,
+            emailMasked: entry.emailMasked,
+            userKey: typedEmail || entry.anonymizedId.toLowerCase(),
+            displayName: entry.displayName,
+            resolvedTenantId: hydratedTenant.id || entry.tenantId,
+            remoteEntry: entry,
+          };
+        }
+      }
     }
 
     setPendingUser(resolved);
-    const linkedDevice = getTrustedDevice(activeTenant.id, resolved.userKey);
+    const effectiveTenantId = resolved.resolvedTenantId || activeTenant.id;
+    const linkedDevice = getTrustedDevice(effectiveTenantId, resolved.userKey);
     setTrustedDeviceForPending(linkedDevice);
 
     // If collaborator OR user already has a linked Face ID / Passkey device on this phone, let them choose Face ID or OTP
@@ -408,7 +537,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     setVerifyingPasskey(true);
     setError('');
     const result = await verifyExistingTrustedDeviceForLogin({
-      tenantId: activeTenant.id,
+      tenantId: pendingUser.resolvedTenantId || activeTenant.id,
       userKey: pendingUser.userKey,
     });
     setVerifyingPasskey(false);
@@ -1262,7 +1391,10 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                 <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
                   {trustedDeviceForPending && passkeyAvailable
                     ? 'Reconocimos tu dispositivo confiable. Desbloquea con Face ID / Huella o usa un código OTP.'
-                    : pendingUser.employee && !pendingUser.employee.onboarded
+                    : (pendingUser.employee && !pendingUser.employee.onboarded) ||
+                        (pendingUser.remoteEntry &&
+                          pendingUser.remoteEntry.role === 'employee' &&
+                          !pendingUser.remoteEntry.onboarded)
                       ? 'Es tu primer ingreso. Recibe tu código OTP de verificación:'
                       : 'Elige cómo validar tu acceso:'}
                 </p>
@@ -1310,7 +1442,10 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                       Código OTP al correo
                     </p>
                     <p className="text-xs font-mono text-[#5E6C84] dark:text-[#8C9BAB] truncate">
-                      {maskEmail(pendingUser.email)}
+                      {pendingUser.emailMasked ||
+                        (pendingUser.email.includes('•') || pendingUser.email.includes('*')
+                          ? pendingUser.email
+                          : maskEmail(pendingUser.email))}
                     </p>
                   </div>
                 </button>

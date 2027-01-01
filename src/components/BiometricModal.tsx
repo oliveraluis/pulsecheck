@@ -37,6 +37,7 @@ interface BiometricModalProps {
   tenantId: string;
   userKey: string;
   userEmail: string;
+  userEmailEnc?: string;
   userLabel: string;
   preferredVerification?: PreferredVerification;
   onConfirm: (usedMethod: ValidationMethod, meta?: CheckInVerificationMeta) => Promise<string>;
@@ -60,6 +61,7 @@ export const BiometricModal: React.FC<BiometricModalProps> = ({
   tenantId,
   userKey,
   userEmail,
+  userEmailEnc,
   userLabel,
   preferredVerification,
   onConfirm,
@@ -131,6 +133,7 @@ export const BiometricModal: React.FC<BiometricModalProps> = ({
       tenantId,
       userKey,
       email: userEmail,
+      emailEnc: userEmailEnc,
       userName: userLabel,
       action: actionRef.current,
     });
@@ -151,7 +154,7 @@ export const BiometricModal: React.FC<BiometricModalProps> = ({
     setOtpPreviewCode(res.deliveryMode === 'dev_preview' && res.previewCode ? res.previewCode : '');
     setOtpSecondsLeft(res.expiresInSeconds);
     window.setTimeout(() => otpInputRef.current?.focus(), 80);
-  }, [tenantId, userKey, userEmail, userLabel]);
+  }, [tenantId, userKey, userEmail, userEmailEnc, userLabel]);
 
   const runDeviceUnlock = useCallback(async () => {
     setInlineError('');

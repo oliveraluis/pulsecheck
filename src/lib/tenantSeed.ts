@@ -76,13 +76,20 @@ export function tenantEntryDisplayUrl(slug: string): string {
   return tenantSubdomainUrl(clean);
 }
 
-function normalizeHostSubdomainForEnv(sub: string): string {
-  const clean = sanitizeSubdomainSlug(sub);
-  const suffix = APP_CONFIG.subdomainSuffix;
-  if (suffix && clean.endsWith(suffix) && clean.length > suffix.length) {
-    return clean.slice(0, -suffix.length);
+export function stripEnvSuffixFromSlug(raw: string): string {
+  const clean = sanitizeSubdomainSlug(raw);
+  if (!clean) return '';
+  const suffixes = [APP_CONFIG.subdomainSuffix, '-qa', '-dev', '-staging'].filter(Boolean);
+  for (const suffix of suffixes) {
+    if (clean.endsWith(suffix) && clean.length > suffix.length + 1) {
+      return clean.slice(0, -suffix.length);
+    }
   }
   return clean;
+}
+
+function normalizeHostSubdomainForEnv(sub: string): string {
+  return stripEnvSuffixFromSlug(sub);
 }
 
 export function resolveInitialTenantSlug(tenants: ConsultoraTenant[]): string {
@@ -90,7 +97,7 @@ export function resolveInitialTenantSlug(tenants: ConsultoraTenant[]): string {
     const params = new URLSearchParams(window.location.search);
     const fromQuery = params.get('tenant')?.trim().toLowerCase();
     if (fromQuery) {
-      const clean = sanitizeSubdomainSlug(fromQuery);
+      const clean = stripEnvSuffixFromSlug(fromQuery);
       const match = tenants.find((t) => t.slug === fromQuery || t.slug === clean || t.id === fromQuery);
       if (match) return match.id;
     }
@@ -129,7 +136,7 @@ export function resolveSubdomainContext(tenants: ConsultoraTenant[]): SubdomainR
   const params = new URLSearchParams(window.location.search);
   const fromQuery = params.get('tenant')?.trim().toLowerCase();
   if (fromQuery) {
-    const clean = sanitizeSubdomainSlug(fromQuery);
+    const clean = stripEnvSuffixFromSlug(fromQuery);
     const match = tenants.find((t) => t.slug === fromQuery || t.slug === clean || t.id === fromQuery);
     if (match) return { kind: 'found', tenant: match, slug: match.slug };
     return { kind: 'not_found', requestedSlug: clean || fromQuery };

@@ -417,6 +417,7 @@ export interface OtpSession {
   kind: 'platform_owner' | 'master_otp' | 'hr_otp' | 'leader_otp' | 'employee_otp';
   tenantId: string;
   email: string;
+  emailEnc?: string;
   displayName: string;
   employeeId?: string;
   anonymizedId: string;
@@ -426,4 +427,42 @@ export interface OtpSession {
   isLeader: boolean;
   needsOnboarding: boolean;
 }
+
+export type AccessIndexRole = 'master' | 'rrhh' | 'lider_pm' | 'employee';
+
+export interface AccessIndexEntry {
+  ownerUid?: string;
+  tenantId: string;
+  tenantSlug: string;
+  tenantName: string;
+  role: AccessIndexRole;
+  status: EmployeeStatus;
+  displayName: string;
+  anonymizedId: string;
+  employeeId?: string;
+  emailEnc?: string;
+  emailMasked: string;
+  roleTitle?: string;
+  project?: string;
+  clientName?: string;
+  defaultSite?: string;
+  chapter?: string;
+  chapterLead?: string;
+  squad?: string;
+  standardDailyHours?: number;
+  onboarded?: boolean;
+  updatedAt?: unknown;
+}
+
+export interface TenantDirectoryEntry {
+  ownerUid?: string;
+  tenantId: string;
+  slug: string;
+  name: string;
+  headquarters: string;
+  status: TenantStatus;
+  domains: string[];
+  updatedAt?: unknown;
+}
+
 

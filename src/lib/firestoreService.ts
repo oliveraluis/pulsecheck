@@ -15,17 +15,21 @@ import {
 import { APP_CONFIG, slugifyKey } from '../config/appConfig';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import type {
+  AccessIndexEntry,
+  AccessIndexRole,
   AdjustmentRequest,
   AttendanceRecord,
   AuditLogEvent,
   ConsultoraTenant,
   EmployeeRecord,
+  EmployeeStatus,
   JustificationCategory,
   AiEngineSource,
   PreferredVerification,
   SiteLocation,
   SiteType,
   TeamMember,
+  TenantDirectoryEntry,
   TenantPayment,
   ValidationMethod,
 } from '../types';
@@ -931,12 +935,281 @@ export async function saveTenantToFirestore(tenant: ConsultoraTenant): Promise<v
       ...(tenant.managerEmailEnc ? { managerEmailEnc: tenant.managerEmailEnc.slice(0, 400) } : {}),
       ...(tenant.managerPhoneEnc ? { managerPhoneEnc: tenant.managerPhoneEnc.slice(0, 400) } : {}),
       hrEmail: tenant.hrEmail.slice(0, 120),
+      ...(Array.isArray(tenant.staffAccounts)
+        ? {
+            staffAccounts: tenant.staffAccounts.slice(0, 30).map((s) => ({
+              id: String(s.id || '').slice(0, 80),
+              role: s.role === 'lider' ? 'lider' : 'rrhh',
+              fullName: String(s.fullName || '').slice(0, 120),
+              email: String(s.email || '').trim().toLowerCase().slice(0, 120),
+              ...(s.phone ? { phone: String(s.phone).slice(0, 30) } : {}),
+              status: s.status === 'inactivo' ? 'inactivo' : 'activo',
+              createdBy: String(s.createdBy || '').slice(0, 120),
+              createdAtIso: String(s.createdAtIso || new Date().toISOString()).slice(0, 40),
+            })),
+          }
+        : {}),
       createdAtIso: tenant.createdAtIso.slice(0, 40),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `tenants/${safeId}`);
   }
+}
+
+export function subscribeTenants(
+  isAdminUser: boolean,
+  onData: (tenants: Partial<ConsultoraTenant>[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  if (!isAdminUser) {
+    return () => {};
+  }
+  const path = 'tenants';
+  const q = query(collection(db, path), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Partial<ConsultoraTenant>) }));
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+export interface SyncAccessIndexInput {
+  identifiers?: string[];
+  hashes?: string[];
+  emailPlain?: string;
+  emailEnc?: string;
+  emailMasked?: string;
+  tenantId: string;
+  tenantSlug: string;
+  tenantName: string;
+  role: AccessIndexRole;
+  status: EmployeeStatus;
+  displayName: string;
+  anonymizedId: string;
+  employeeId?: string;
+  roleTitle?: string;
+  project?: string;
+  clientName?: string;
+  defaultSite?: string;
+  chapter?: string;
+  chapterLead?: string;
+  squad?: string;
+  standardDailyHours?: number;
+  onboarded?: boolean;
+}
+
+export interface SyncTenantDirectoryInput {
+  tenantId: string;
+  slug: string;
+  name: string;
+  headquarters: string;
+  status: 'activo' | 'prueba' | 'suspendido';
+  domains: string[];
+}
+
+export async function syncCrossDeviceDirectory(params: {
+  accessEntries?: SyncAccessIndexInput[];
+  tenants?: SyncTenantDirectoryInput[];
+  writeToFirestore?: boolean;
+}): Promise<void> {
+  const accessEntries = params.accessEntries || [];
+  const tenants = params.tenants || [];
+  if (accessEntries.length === 0 && tenants.length === 0) return;
+
+  let syncedHashes: Array<{ hash: string; entry: AccessIndexEntry }> = [];
+  let syncedTenants: TenantDirectoryEntry[] = [];
+
+  try {
+    const res = await fetch('/api/auth/directory/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accessEntries, tenants }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        syncedHashes?: Array<{ hash: string; entry: AccessIndexEntry }>;
+        syncedTenants?: TenantDirectoryEntry[];
+      };
+      if (Array.isArray(data.syncedHashes)) syncedHashes = data.syncedHashes;
+      if (Array.isArray(data.syncedTenants)) syncedTenants = data.syncedTenants;
+    }
+  } catch {
+    // Non-blocking network fallback
+  }
+
+  const uid = auth.currentUser?.uid;
+  if (!params.writeToFirestore || !uid) return;
+
+  // Persist blind-indexed records & public non-PII tenant routing into Firestore in batches
+  const ops: Array<() => void> = [];
+  const batch = writeBatch(db);
+  let opCount = 0;
+
+  for (const item of syncedHashes) {
+    if (!/^[a-f0-9]{32}$/.test(item.hash)) continue;
+    const e = item.entry;
+    const cleanTenantId = String(e.tenantId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+    const cleanSlug = String(e.tenantSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40);
+    const cleanAnon = String(e.anonymizedId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+    if (!cleanTenantId || cleanSlug.length < 2 || cleanAnon.length < 3 || e.displayName.length < 2) continue;
+
+    const payload: Record<string, unknown> = {
+      ownerUid: uid,
+      tenantId: cleanTenantId,
+      tenantSlug: cleanSlug,
+      tenantName: e.tenantName.slice(0, 120),
+      role: e.role,
+      status: e.status,
+      displayName: e.displayName.slice(0, 120),
+      anonymizedId: cleanAnon,
+      emailMasked: (e.emailMasked || 'tu correo corporativo').slice(0, 120),
+      updatedAt: serverTimestamp(),
+    };
+    if (e.employeeId) payload.employeeId = e.employeeId.slice(0, 80);
+    if (e.emailEnc) payload.emailEnc = e.emailEnc.slice(0, 400);
+    if (e.roleTitle) payload.roleTitle = e.roleTitle.slice(0, 80);
+    if (e.project) payload.project = e.project.slice(0, 100);
+    if (e.clientName) payload.clientName = e.clientName.slice(0, 100);
+    if (e.defaultSite) payload.defaultSite = e.defaultSite.slice(0, 120);
+    if (e.chapter) payload.chapter = e.chapter.slice(0, 80);
+    if (e.chapterLead) payload.chapterLead = e.chapterLead.slice(0, 100);
+    if (e.squad) payload.squad = e.squad.slice(0, 100);
+    if (typeof e.standardDailyHours === 'number' && e.standardDailyHours >= 1 && e.standardDailyHours <= 24) {
+      payload.standardDailyHours = e.standardDailyHours;
+    }
+    if (typeof e.onboarded === 'boolean') payload.onboarded = e.onboarded;
+
+    if (opCount < 450) {
+      batch.set(doc(db, 'accessIndex', item.hash), payload);
+      opCount += 1;
+      ops.push(() => {});
+    }
+  }
+
+  for (const t of syncedTenants) {
+    const cleanSlug = String(t.slug || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40);
+    const cleanTenantId = String(t.tenantId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+    if (cleanSlug.length < 2 || !cleanTenantId || t.name.length < 2) continue;
+    if (opCount < 490) {
+      batch.set(doc(db, 'tenantDirectory', cleanSlug), {
+        ownerUid: uid,
+        tenantId: cleanTenantId,
+        slug: cleanSlug,
+        name: t.name.slice(0, 120),
+        headquarters: (t.headquarters || 'Oficina Principal').slice(0, 120),
+        status: t.status,
+        domains: (t.domains || []).slice(0, 10).map((d) => String(d).slice(0, 80)),
+        updatedAt: serverTimestamp(),
+      });
+      opCount += 1;
+      ops.push(() => {});
+    }
+  }
+
+  if (ops.length === 0) return;
+  try {
+    await batch.commit();
+  } catch {
+    // Non-blocking: server cache already synced; Firestore may deny if non-admin signed in
+  }
+}
+
+export async function resolveCrossDeviceUser(
+  identifier: string
+): Promise<{ hash: string | null; entry: AccessIndexEntry | null; rateLimited?: boolean }> {
+  const clean = identifier.trim();
+  if (clean.length < 4) return { hash: null, entry: null };
+
+  let hash: string | null = null;
+  let serverEntry: AccessIndexEntry | null = null;
+
+  try {
+    const res = await fetch('/api/auth/directory/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: clean }),
+    });
+    if (res.status === 429) {
+      return { hash: null, entry: null, rateLimited: true };
+    }
+    if (res.ok) {
+      const data = (await res.json()) as {
+        found?: boolean;
+        hash?: string;
+        entry?: AccessIndexEntry;
+      };
+      hash = data.hash || null;
+      if (data.found && data.entry) {
+        serverEntry = data.entry;
+      }
+    }
+  } catch {
+    // Fall through to Firestore check if hash available
+  }
+
+  // Always check Firestore /accessIndex/{hash} first when hash is valid so persistent cloud state wins across Render restarts
+  if (hash && /^[a-f0-9]{32}$/.test(hash)) {
+    try {
+      const snap = await getDoc(doc(db, 'accessIndex', hash));
+      if (snap.exists()) {
+        return { hash, entry: snap.data() as AccessIndexEntry };
+      }
+    } catch {
+      // Firestore unavailable or offline; fallback to serverEntry
+    }
+  }
+
+  return { hash, entry: serverEntry };
+}
+
+export async function resolveCrossDeviceTenant(
+  rawSlug: string
+): Promise<TenantDirectoryEntry | null> {
+  const cleaned = rawSlug
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-(qa|dev|staging)$/, '')
+    .slice(0, 40);
+
+  if (!cleaned || cleaned.length < 2) return null;
+
+  // 1) Try Firestore /tenantDirectory/{slug} (survives Render restarts)
+  try {
+    const snap = await getDoc(doc(db, 'tenantDirectory', cleaned));
+    if (snap.exists()) {
+      return snap.data() as TenantDirectoryEntry;
+    }
+  } catch {
+    // Continue to server fallback
+  }
+
+  // 2) Fallback to warm server memory cache
+  try {
+    const res = await fetch(`/api/auth/tenant-directory/${encodeURIComponent(cleaned)}`);
+    if (res.ok) {
+      const data = (await res.json()) as { found?: boolean; tenant?: TenantDirectoryEntry };
+      if (data.found && data.tenant) return data.tenant;
+    }
+  } catch {
+    // Ignore
+  }
+
+  return null;
 }
 
 export async function saveTenantPaymentToFirestore(payment: TenantPayment): Promise<void> {

@@ -167,6 +167,14 @@ jobs:
           echo "Desplegando ${RELEASE_BRANCH} (${TARGET_SHA}) en Render QA..."
 
           if [ -n "$RENDER_API_KEY" ] && [ -n "$RENDER_QA_SERVICE_ID" ]; then
+            echo "Actualizando rama activa de Render QA -> ${RELEASE_BRANCH}..."
+            curl --fail-with-body -sS -X PATCH \
+              "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}" \
+              -H "Authorization: Bearer ${RENDER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "{\"branch\":\"${RELEASE_BRANCH}\"}"
+
+            echo "Disparando despliegue de commit exacto ${TARGET_SHA}..."
             curl --fail-with-body -sS -X POST \
               "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}/deploys" \
               -H "Authorization: Bearer ${RENDER_API_KEY}" \
@@ -180,7 +188,7 @@ jobs:
             fi
             curl --fail-with-body -sS -X POST "${HOOK_URL}"
           else
-            echo "ERROR: Configura RENDER_QA_DEPLOY_HOOK_URL (o RENDER_API_KEY + RENDER_QA_SERVICE_ID) en GitHub Secrets."
+            echo "ERROR: Configura RENDER_API_KEY + RENDER_QA_SERVICE_ID (recomendado para ramas release/* dinámicas) o RENDER_QA_DEPLOY_HOOK_URL en GitHub Secrets."
             exit 1
           fi
 

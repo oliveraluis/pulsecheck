@@ -4,10 +4,12 @@ import {
   Check,
   CheckCircle2,
   Globe,
+  Loader2,
   Moon,
   Sun,
 } from 'lucide-react';
 import { APP_CONFIG } from '../config/appConfig';
+import { resolveCrossDeviceTenant, resolveCrossDeviceUser } from '../lib/firestoreService';
 import {
   DEFAULT_USD_TO_PEN,
   SAAS_PLANS,
@@ -25,10 +27,18 @@ import {
 import {
   isPlatformPreviewHostname,
   sanitizeSubdomainSlug,
+  stripEnvSuffixFromSlug,
   tenantEntryDisplayUrl,
   tenantSubdomainUrl,
 } from '../lib/tenantSeed';
-import type { BillingCycle, ConsultoraTenant, SaasPlan, TenantLead } from '../types';
+import type {
+  AccessIndexEntry,
+  BillingCycle,
+  ConsultoraTenant,
+  SaasPlan,
+  TenantDirectoryEntry,
+  TenantLead,
+} from '../types';
 
 export interface NewLeadInput {
   companyName: string;
@@ -48,7 +58,9 @@ interface PublicLandingViewProps {
   tenants: ConsultoraTenant[];
   exchangeRate: number;
   initialRequestedSlug?: string;
-  onOpenLogin: (tenantId?: string) => void;
+  onOpenLogin: (tenantId?: string, initialIdentifier?: string) => void;
+  onResolvedRemoteTenant?: (remote: TenantDirectoryEntry) => void;
+  onResolvedRemoteUser?: (entry: AccessIndexEntry, typedIdentifier: string) => void;
   onSimulateUnknownSubdomain: (slug: string) => void;
   onSubmitLead: (input: NewLeadInput) => TenantLead;
 }
@@ -107,6 +119,8 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
   exchangeRate,
   initialRequestedSlug,
   onOpenLogin,
+  onResolvedRemoteTenant,
+  onResolvedRemoteUser,
   onSimulateUnknownSubdomain,
   onSubmitLead,
 }) => {
@@ -162,6 +176,7 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
   const [heroMode, setHeroMode] = useState<'production' | 'qa'>('production');
   const [workspaceSlugInput, setWorkspaceSlugInput] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
+  const [resolvingWorkspace, setResolvingWorkspace] = useState(false);
 
   // Lead form state
   const [companyName, setCompanyName] = useState('');
@@ -175,16 +190,82 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
   const [submittedLead, setSubmittedLead] = useState<TenantLead | null>(null);
 
   const effectiveHeroMode = APP_CONFIG.isProduction ? 'production' : heroMode;
-  const cleanWorkspaceSlug = useMemo(
-    () => sanitizeSubdomainSlug(workspaceSlugInput),
-    [workspaceSlugInput]
-  );
+  const trimmedWorkspaceInput = workspaceSlugInput.trim();
+  const isIdentifierMode =
+    trimmedWorkspaceInput.includes('@') || /^\d{6,15}$/.test(trimmedWorkspaceInput.replace(/\s+/g, ''));
 
-  const handleWorkspaceLookup = (e: React.FormEvent) => {
+  const cleanWorkspaceSlug = useMemo(() => {
+    if (isIdentifierMode) return '';
+    const withoutDomain = trimmedWorkspaceInput
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .split('/')[0]
+      .replace(new RegExp(`\\.${APP_CONFIG.saasBaseDomain.replace(/\./g, '\\.')}$`), '');
+    return stripEnvSuffixFromSlug(withoutDomain);
+  }, [trimmedWorkspaceInput, isIdentifierMode]);
+
+  const handleWorkspaceLookup = async (e: React.FormEvent) => {
     e.preventDefault();
     setWorkspaceError('');
+    const raw = trimmedWorkspaceInput.toLowerCase();
+    if (!raw) {
+      setWorkspaceError('Ingresa el subdominio de tu consultora (ej: idm) o tu correo corporativo.');
+      return;
+    }
+
+    // 1) Auto-discovery by email or DNI/phone (solves "which consultora do I belong to?")
+    if (isIdentifierMode) {
+      setResolvingWorkspace(true);
+      const localMatch = tenants.find(
+        (t) =>
+          t.managerEmail.toLowerCase() === raw ||
+          t.hrEmail.toLowerCase() === raw ||
+          (t.staffAccounts || []).some((s) => s.email.toLowerCase() === raw)
+      );
+      if (localMatch) {
+        setResolvingWorkspace(false);
+        onOpenLogin(localMatch.id, raw);
+        return;
+      }
+
+      const remote = await resolveCrossDeviceUser(raw);
+      setResolvingWorkspace(false);
+      if (remote.rateLimited) {
+        setWorkspaceError('Demasiados intentos. Espera un momento e intenta nuevamente.');
+        return;
+      }
+      if (remote.entry) {
+        if (onResolvedRemoteUser) {
+          onResolvedRemoteUser(remote.entry, raw);
+        } else {
+          onOpenLogin(remote.entry.tenantId, raw);
+        }
+        return;
+      }
+
+      // Fallback: match corporate email domain against known consultoras
+      if (raw.includes('@')) {
+        const domain = raw.split('@')[1]?.trim();
+        const domainMatch = domain
+          ? tenants.find((t) =>
+              t.domains.some((d) => d.trim().toLowerCase() === domain)
+            )
+          : undefined;
+        if (domainMatch) {
+          onOpenLogin(domainMatch.id, raw);
+          return;
+        }
+      }
+
+      setWorkspaceError(
+        'No encontramos una cuenta asociada a este correo o DNI. Verifica que RR.HH. te haya registrado o escribe el subdominio de tu consultora.'
+      );
+      return;
+    }
+
+    // 2) Subdomain lookup (automatically strips -qa/-dev/-staging and full domain if pasted)
     if (!cleanWorkspaceSlug) {
-      setWorkspaceError('Ingresa el identificador de tu consultora (ej: tuempresa).');
+      setWorkspaceError('Ingresa el identificador de tu consultora (ej: idm) o tu correo.');
       return;
     }
     const match = tenants.find((t) => t.slug === cleanWorkspaceSlug);
@@ -201,6 +282,20 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
       onOpenLogin(match.id);
       return;
     }
+
+    // Check Firestore /tenantDirectory/{slug} for consultoras created on another device
+    setResolvingWorkspace(true);
+    const remoteTenant = await resolveCrossDeviceTenant(cleanWorkspaceSlug);
+    setResolvingWorkspace(false);
+    if (remoteTenant) {
+      if (onResolvedRemoteTenant) {
+        onResolvedRemoteTenant(remoteTenant);
+      } else {
+        onOpenLogin(remoteTenant.tenantId);
+      }
+      return;
+    }
+
     onSimulateUnknownSubdomain(cleanWorkspaceSlug);
   };
 
@@ -413,7 +508,7 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
                         Ingresa a tu espacio corporativo
                       </h2>
                       <p className="mt-1 text-xs leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB]">
-                        Escribe el subdominio asignado a tu consultora para entrar directamente a tu portal aislado con sus clientes y políticas.
+                        Escribe el subdominio de tu consultora o directamente tu correo corporativo / DNI para detectar tu portal automáticamente.
                       </p>
                     </div>
 
@@ -422,7 +517,7 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
                         htmlFor="workspace-slug-input"
                         className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
                       >
-                        Subdominio de tu consultora
+                        Subdominio o correo corporativo
                       </label>
                       <div className="flex items-stretch rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] focus-within:border-[#0052CC] dark:focus-within:border-[#579DFF] overflow-hidden">
                         <input
@@ -433,19 +528,26 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
                             setWorkspaceSlugInput(e.target.value);
                             if (workspaceError) setWorkspaceError('');
                           }}
-                          placeholder="tuempresa"
+                          placeholder="tuempresa o tu@correo.pe"
                           autoComplete="off"
                           spellCheck={false}
                           className="min-w-0 flex-1 bg-transparent px-3 py-2.5 text-sm font-mono text-[#172B4D] dark:text-[#B6C2CF] focus:outline-none"
                         />
-                        <span className="flex items-center px-3 text-xs font-mono text-[#5E6C84] dark:text-[#8C9BAB] border-l border-[#DFE1E6] dark:border-[#38414A] bg-[#EBECF0]/60 dark:bg-[#22272B] whitespace-nowrap shrink-0">
-                          {APP_CONFIG.subdomainSuffix}.{APP_CONFIG.saasBaseDomain}
-                        </span>
+                        {!isIdentifierMode && (
+                          <span className="flex items-center px-3 text-xs font-mono text-[#5E6C84] dark:text-[#8C9BAB] border-l border-[#DFE1E6] dark:border-[#38414A] bg-[#EBECF0]/60 dark:bg-[#22272B] whitespace-nowrap shrink-0">
+                            {APP_CONFIG.subdomainSuffix}.{APP_CONFIG.saasBaseDomain}
+                          </span>
+                        )}
                       </div>
-                      {cleanWorkspaceSlug && (
+                      {!isIdentifierMode && cleanWorkspaceSlug && (
                         <p className="flex items-center gap-1.5 text-[11px] font-mono text-[#0052CC] dark:text-[#579DFF] truncate">
                           <Globe className="h-3 w-3 shrink-0" />
                           <span>{tenantSubdomainUrl(cleanWorkspaceSlug)}</span>
+                        </p>
+                      )}
+                      {isIdentifierMode && (
+                        <p className="text-[11px] text-[#0052CC] dark:text-[#579DFF]">
+                          Detectaremos automáticamente tu consultora con este identificador.
                         </p>
                       )}
                       {workspaceError && (
@@ -455,10 +557,20 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
 
                     <button
                       type="submit"
-                      className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2.5 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[42px]"
+                      disabled={resolvingWorkspace}
+                      className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2.5 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[42px] disabled:opacity-60"
                     >
-                      Ir a mi portal
-                      <ArrowRight className="h-4 w-4" />
+                      {resolvingWorkspace ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Buscando tu espacio…
+                        </>
+                      ) : (
+                        <>
+                          Ir a mi portal
+                          <ArrowRight className="h-4 w-4" />
+                        </>
+                      )}
                     </button>
                   </form>
 

@@ -89,6 +89,15 @@ jobs:
           echo "Deploying commit ${TARGET_SHA} (${RELEASE_REF}) to Render QA..."
 
           if [ -n "$RENDER_API_KEY" ] && [ -n "$RENDER_QA_SERVICE_ID" ]; then
+            if [[ "$RELEASE_REF" == release/* ]]; then
+              echo "Updating Render QA active branch -> ${RELEASE_REF}..."
+              curl --fail-with-body -sS -X PATCH \
+                "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}" \
+                -H "Authorization: Bearer ${RENDER_API_KEY}" \
+                -H "Content-Type: application/json" \
+                -d "{\"branch\":\"${RELEASE_REF}\"}"
+            fi
+
             curl --fail-with-body -sS -X POST \
               "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}/deploys" \
               -H "Authorization: Bearer ${RENDER_API_KEY}" \
@@ -102,7 +111,7 @@ jobs:
             fi
             curl --fail-with-body -sS -X POST "${HOOK_URL}"
           else
-            echo "ERROR: Configure RENDER_QA_DEPLOY_HOOK_URL (or RENDER_API_KEY + RENDER_QA_SERVICE_ID) in GitHub Secrets."
+            echo "ERROR: Configure RENDER_API_KEY + RENDER_QA_SERVICE_ID (or RENDER_QA_DEPLOY_HOOK_URL) in GitHub Secrets."
             exit 1
           fi
 

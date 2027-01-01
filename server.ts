@@ -178,6 +178,43 @@ const OWNER_SESSION_TTL_MS = 4 * 60 * 60 * 1000;
 const OWNER_KEY_WINDOW_MS = 15 * 60 * 1000;
 const OWNER_KEY_MAX_FAILURES = 5;
 const MAX_CHALLENGE_ENTRIES = 2000;
+const MAX_ACCESS_INDEX_ENTRIES = 5000;
+const MAX_TENANT_DIR_ENTRIES = 500;
+const RESOLVE_WINDOW_MS = 60_000;
+const RESOLVE_MAX_PER_WINDOW = 40;
+
+interface ServerAccessIndexEntry {
+  tenantId: string;
+  tenantSlug: string;
+  tenantName: string;
+  role: 'master' | 'rrhh' | 'lider_pm' | 'employee';
+  status: 'pendiente_activacion' | 'activo' | 'inactivo';
+  displayName: string;
+  anonymizedId: string;
+  employeeId?: string;
+  emailEnc?: string;
+  emailMasked: string;
+  roleTitle?: string;
+  project?: string;
+  clientName?: string;
+  defaultSite?: string;
+  chapter?: string;
+  chapterLead?: string;
+  squad?: string;
+  standardDailyHours?: number;
+  onboarded?: boolean;
+  updatedAtIso: string;
+}
+
+interface ServerTenantDirectoryEntry {
+  tenantId: string;
+  slug: string;
+  name: string;
+  headquarters: string;
+  status: 'activo' | 'prueba' | 'suspendido';
+  domains: string[];
+  updatedAtIso: string;
+}
 
 const webauthnChallenges = new Map<string, WebAuthnChallengeEntry>();
 const checkInOtpStore = new Map<string, CheckInOtpEntry>();
@@ -185,6 +222,27 @@ const ownerOtpStore = new Map<string, OwnerOtpEntry>();
 const ownerSessions = new Map<string, OwnerSessionEntry>();
 const ownerKeyFailuresByIp = new Map<string, OwnerFailedAttemptEntry>();
 const otpCooldownByUser = new Map<string, number>();
+const serverAccessIndex = new Map<string, ServerAccessIndexEntry>();
+const serverTenantDirectory = new Map<string, ServerTenantDirectoryEntry>();
+const directoryResolveRateByIp = new Map<string, { count: number; resetAt: number }>();
+
+function normalizeDirectorySlug(raw: string): string {
+  const clean = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  for (const suffix of ['-qa', '-dev', '-staging']) {
+    if (clean.endsWith(suffix) && clean.length > suffix.length + 1) {
+      return clean.slice(0, -suffix.length);
+    }
+  }
+  return clean;
+}
 
 function pruneExpiredAuthEntries(now: number): void {
   for (const [key, entry] of webauthnChallenges.entries()) {
@@ -204,6 +262,9 @@ function pruneExpiredAuthEntries(now: number): void {
   }
   for (const [key, expiresAt] of otpCooldownByUser.entries()) {
     if (expiresAt <= now) otpCooldownByUser.delete(key);
+  }
+  for (const [key, entry] of directoryResolveRateByIp.entries()) {
+    if (entry.resetAt <= now) directoryResolveRateByIp.delete(key);
   }
 }
 
@@ -901,6 +962,7 @@ async function startServer() {
     const tenantId = typeof req.body?.tenantId === 'string' ? req.body.tenantId.trim().slice(0, 60) : '';
     const userKey = typeof req.body?.userKey === 'string' ? req.body.userKey.trim().toLowerCase().slice(0, 120) : '';
     const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 120) : '';
+    const rawEmailEnc = typeof req.body?.emailEnc === 'string' ? req.body.emailEnc.trim().slice(0, 400) : '';
     const userName = typeof req.body?.userName === 'string' ? req.body.userName.trim().slice(0, 80) : 'Colaborador';
     const action = req.body?.action === 'check_out' ? 'check_out' : 'check_in';
 
@@ -922,7 +984,11 @@ async function startServer() {
       return;
     }
 
-    const candidateEmail = rawEmail || (userKey.includes('@') ? userKey : '');
+    const decryptedEncEmail = rawEmailEnc.startsWith('enc:v1:') ? decryptField(rawEmailEnc).trim().toLowerCase() : '';
+    const candidateEmail =
+      (rawEmail && !rawEmail.includes('•') && !rawEmail.includes('*') ? rawEmail : '') ||
+      (decryptedEncEmail && decryptedEncEmail !== '[clave-rotada]' ? decryptedEncEmail : '') ||
+      (userKey.includes('@') && !userKey.includes('•') ? userKey : '');
     const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidateEmail);
     const maskedDestination = validEmail ? maskEmail(candidateEmail) : 'tu correo corporativo';
 
@@ -1052,6 +1118,7 @@ async function startServer() {
     const tenantId = typeof req.body?.tenantId === 'string' ? req.body.tenantId.trim().slice(0, 60) : '';
     const userKey = typeof req.body?.userKey === 'string' ? req.body.userKey.trim().toLowerCase().slice(0, 120) : '';
     const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 120) : '';
+    const rawEmailEnc = typeof req.body?.emailEnc === 'string' ? req.body.emailEnc.trim().slice(0, 400) : '';
     const userName = typeof req.body?.userName === 'string' ? req.body.userName.trim().slice(0, 80) : 'Usuario';
 
     if (!tenantId || !userKey) {
@@ -1072,7 +1139,11 @@ async function startServer() {
       return;
     }
 
-    const candidateEmail = rawEmail || (userKey.includes('@') ? userKey : '');
+    const decryptedEncEmail = rawEmailEnc.startsWith('enc:v1:') ? decryptField(rawEmailEnc).trim().toLowerCase() : '';
+    const candidateEmail =
+      (rawEmail && !rawEmail.includes('•') && !rawEmail.includes('*') ? rawEmail : '') ||
+      (decryptedEncEmail && decryptedEncEmail !== '[clave-rotada]' ? decryptedEncEmail : '') ||
+      (userKey.includes('@') && !userKey.includes('•') ? userKey : '');
     const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidateEmail);
     const maskedDestination = validEmail ? maskEmail(candidateEmail) : 'tu correo corporativo';
 
@@ -1512,6 +1583,185 @@ async function startServer() {
     }
     res.json({
       hash: hashBlindIndex(identifier),
+    });
+  });
+
+  // Zero-PII cross-device blind-index directory sync (mirrors authorized tenant staff & collaborators)
+  app.post('/api/auth/directory/sync', (req, res) => {
+    const rawAccess = Array.isArray(req.body?.accessEntries) ? req.body.accessEntries.slice(0, 120) : [];
+    const rawTenants = Array.isArray(req.body?.tenants) ? req.body.tenants.slice(0, 40) : [];
+    const nowIso = new Date().toISOString();
+
+    const validRoles = new Set(['master', 'rrhh', 'lider_pm', 'employee']);
+    const validStatuses = new Set(['pendiente_activacion', 'activo', 'inactivo']);
+    const validTenantStatuses = new Set(['activo', 'prueba', 'suspendido']);
+
+    const syncedHashes: Array<{ hash: string; entry: ServerAccessIndexEntry }> = [];
+    const syncedTenants: ServerTenantDirectoryEntry[] = [];
+
+    for (const rawT of rawTenants) {
+      const slug = normalizeDirectorySlug(String(rawT?.slug || ''));
+      const tenantId = String(rawT?.tenantId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+      const name = String(rawT?.name || '').trim().slice(0, 120);
+      if (!slug || slug.length < 2 || !tenantId || name.length < 2) continue;
+      const status = validTenantStatuses.has(String(rawT?.status || ''))
+        ? (String(rawT.status) as ServerTenantDirectoryEntry['status'])
+        : 'activo';
+      const domains = Array.isArray(rawT?.domains)
+        ? rawT.domains.slice(0, 10).map((d: unknown) => String(d || '').trim().toLowerCase().slice(0, 80)).filter(Boolean)
+        : [];
+      const tenantEntry: ServerTenantDirectoryEntry = {
+        tenantId,
+        slug,
+        name,
+        headquarters: String(rawT?.headquarters || 'Oficina Principal').trim().slice(0, 120),
+        status,
+        domains,
+        updatedAtIso: nowIso,
+      };
+      if (serverTenantDirectory.size >= MAX_TENANT_DIR_ENTRIES && !serverTenantDirectory.has(slug)) {
+        const oldestKey = serverTenantDirectory.keys().next().value;
+        if (oldestKey) serverTenantDirectory.delete(oldestKey);
+      }
+      serverTenantDirectory.set(slug, tenantEntry);
+      syncedTenants.push(tenantEntry);
+    }
+
+    for (const item of rawAccess) {
+      const tenantId = String(item?.tenantId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+      const tenantSlug = normalizeDirectorySlug(String(item?.tenantSlug || ''));
+      const tenantName = String(item?.tenantName || '').trim().slice(0, 120);
+      const displayName = String(item?.displayName || '').trim().slice(0, 120);
+      const anonymizedId = String(item?.anonymizedId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+      const role = validRoles.has(String(item?.role || ''))
+        ? (String(item.role) as ServerAccessIndexEntry['role'])
+        : 'employee';
+      const status = validStatuses.has(String(item?.status || ''))
+        ? (String(item.status) as ServerAccessIndexEntry['status'])
+        : 'activo';
+
+      if (!tenantId || !tenantSlug || tenantName.length < 2 || displayName.length < 2 || anonymizedId.length < 3) {
+        continue;
+      }
+
+      const rawEmailPlain = typeof item?.emailPlain === 'string' ? item.emailPlain.trim().toLowerCase().slice(0, 120) : '';
+      const validPlainEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmailPlain) && !rawEmailPlain.includes('•');
+      const incomingEnc = typeof item?.emailEnc === 'string' && item.emailEnc.startsWith('enc:v1:') ? item.emailEnc.slice(0, 400) : '';
+      const emailEnc = incomingEnc || (validPlainEmail ? encryptField(rawEmailPlain) : '');
+      const emailMasked =
+        (typeof item?.emailMasked === 'string' && item.emailMasked.trim() ? item.emailMasked.trim().slice(0, 120) : '') ||
+        (validPlainEmail ? maskEmail(rawEmailPlain) : 'tu correo corporativo');
+
+      const entry: ServerAccessIndexEntry = {
+        tenantId,
+        tenantSlug,
+        tenantName,
+        role,
+        status,
+        displayName,
+        anonymizedId,
+        ...(typeof item?.employeeId === 'string' && item.employeeId.trim()
+          ? { employeeId: item.employeeId.trim().slice(0, 80) }
+          : {}),
+        ...(emailEnc ? { emailEnc } : {}),
+        emailMasked,
+        ...(typeof item?.roleTitle === 'string' && item.roleTitle.trim() ? { roleTitle: item.roleTitle.trim().slice(0, 80) } : {}),
+        ...(typeof item?.project === 'string' && item.project.trim() ? { project: item.project.trim().slice(0, 100) } : {}),
+        ...(typeof item?.clientName === 'string' && item.clientName.trim() ? { clientName: item.clientName.trim().slice(0, 100) } : {}),
+        ...(typeof item?.defaultSite === 'string' && item.defaultSite.trim() ? { defaultSite: item.defaultSite.trim().slice(0, 120) } : {}),
+        ...(typeof item?.chapter === 'string' && item.chapter.trim() ? { chapter: item.chapter.trim().slice(0, 80) } : {}),
+        ...(typeof item?.chapterLead === 'string' && item.chapterLead.trim() ? { chapterLead: item.chapterLead.trim().slice(0, 100) } : {}),
+        ...(typeof item?.squad === 'string' && item.squad.trim() ? { squad: item.squad.trim().slice(0, 100) } : {}),
+        ...(typeof item?.standardDailyHours === 'number' && item.standardDailyHours >= 1 && item.standardDailyHours <= 24
+          ? { standardDailyHours: item.standardDailyHours }
+          : {}),
+        ...(typeof item?.onboarded === 'boolean' ? { onboarded: item.onboarded } : {}),
+        updatedAtIso: nowIso,
+      };
+
+      const hashSet = new Set<string>();
+      if (Array.isArray(item?.hashes)) {
+        for (const h of item.hashes) {
+          const cleanH = String(h || '').trim().toLowerCase();
+          if (/^[a-f0-9]{32}$/.test(cleanH)) hashSet.add(cleanH);
+        }
+      }
+      if (Array.isArray(item?.identifiers)) {
+        for (const ident of item.identifiers) {
+          const cleanIdent = String(ident || '').trim();
+          if (cleanIdent.length >= 4 && !cleanIdent.includes('•') && !cleanIdent.includes('*')) {
+            const hashed = hashBlindIndex(cleanIdent);
+            if (hashed) hashSet.add(hashed);
+          }
+        }
+      }
+      if (validPlainEmail) {
+        const emailHashed = hashBlindIndex(rawEmailPlain);
+        if (emailHashed) hashSet.add(emailHashed);
+      }
+
+      for (const h of hashSet) {
+        if (serverAccessIndex.size >= MAX_ACCESS_INDEX_ENTRIES && !serverAccessIndex.has(h)) {
+          const oldestKey = serverAccessIndex.keys().next().value;
+          if (oldestKey) serverAccessIndex.delete(oldestKey);
+        }
+        serverAccessIndex.set(h, entry);
+        syncedHashes.push({ hash: h, entry });
+      }
+    }
+
+    res.json({
+      ok: true,
+      syncedHashes,
+      syncedTenants,
+      persistentKeyConfigured: PII_KEY_CONFIGURED,
+    });
+  });
+
+  // Zero-PII rate-limited cross-device login identifier resolution
+  app.post('/api/auth/directory/resolve', (req, res) => {
+    const now = Date.now();
+    pruneExpiredAuthEntries(now);
+
+    const clientIp = (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+    const rate = directoryResolveRateByIp.get(clientIp);
+    if (rate && rate.resetAt > now && rate.count >= RESOLVE_MAX_PER_WINDOW) {
+      res.status(429).json({ error: 'Demasiados intentos de búsqueda. Espera un minuto.' });
+      return;
+    }
+    directoryResolveRateByIp.set(clientIp, {
+      count: rate && rate.resetAt > now ? rate.count + 1 : 1,
+      resetAt: rate && rate.resetAt > now ? rate.resetAt : now + RESOLVE_WINDOW_MS,
+    });
+
+    const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim() : '';
+    if (identifier.length < 4 || identifier.length > 120) {
+      res.status(400).json({ error: 'Identificador inválido.' });
+      return;
+    }
+
+    const hash = hashBlindIndex(identifier);
+    const entry = hash ? serverAccessIndex.get(hash) : undefined;
+
+    res.json({
+      found: Boolean(entry),
+      hash,
+      ...(entry ? { entry } : {}),
+    });
+  });
+
+  // Non-PII consultora portal lookup by exact slug (strips -qa/-dev/-staging suffixes)
+  app.get('/api/auth/tenant-directory/:slug', (req, res) => {
+    const cleanSlug = normalizeDirectorySlug(req.params.slug || '');
+    if (!cleanSlug || cleanSlug.length < 2) {
+      res.status(400).json({ found: false, error: 'Subdominio inválido.' });
+      return;
+    }
+    const tenant = serverTenantDirectory.get(cleanSlug);
+    res.json({
+      found: Boolean(tenant),
+      normalizedSlug: cleanSlug,
+      ...(tenant ? { tenant } : {}),
     });
   });
 

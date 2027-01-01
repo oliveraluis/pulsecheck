@@ -179,6 +179,22 @@
         "managerEmailEnc": { "type": "string", "maxLength": 400 },
         "managerPhoneEnc": { "type": "string", "maxLength": 400 },
         "hrEmail": { "type": "string", "maxLength": 120 },
+        "staffAccounts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string", "maxLength": 80 },
+              "role": { "type": "string", "enum": ["rrhh", "lider"] },
+              "fullName": { "type": "string", "maxLength": 120 },
+              "email": { "type": "string", "maxLength": 120 },
+              "phone": { "type": "string", "maxLength": 30 },
+              "status": { "type": "string", "enum": ["activo", "inactivo"] },
+              "createdBy": { "type": "string", "maxLength": 120 },
+              "createdAtIso": { "type": "string", "maxLength": 40 }
+            }
+          }
+        },
         "createdAtIso": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -213,6 +229,51 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerUid", "tenantId", "tenantName", "plan", "billingCycle", "periodLabel", "amountUsd", "exchangeRate", "amountPen", "method", "operationNumber", "paidAtIso", "notes", "status", "createdAtIso", "updatedAt"]
+    },
+    "AccessIndexEntry": {
+      "title": "AccessIndexEntry",
+      "description": "Índice ciego HMAC-SHA256 para resolución segura de inicio de sesión multidispositivo sin PII en texto claro.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "tenantSlug": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-z0-9\\-]+$" },
+        "tenantName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["master", "rrhh", "lider_pm", "employee"] },
+        "status": { "type": "string", "enum": ["pendiente_activacion", "activo", "inactivo"] },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "anonymizedId": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "employeeId": { "type": "string", "maxLength": 80 },
+        "emailEnc": { "type": "string", "maxLength": 400 },
+        "emailMasked": { "type": "string", "maxLength": 120 },
+        "roleTitle": { "type": "string", "maxLength": 80 },
+        "project": { "type": "string", "maxLength": 100 },
+        "clientName": { "type": "string", "maxLength": 100 },
+        "defaultSite": { "type": "string", "maxLength": 120 },
+        "chapter": { "type": "string", "maxLength": 80 },
+        "chapterLead": { "type": "string", "maxLength": 100 },
+        "squad": { "type": "string", "maxLength": 100 },
+        "standardDailyHours": { "type": "number" },
+        "onboarded": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "tenantId", "tenantSlug", "tenantName", "role", "status", "displayName", "anonymizedId", "emailMasked", "updatedAt"]
+    },
+    "TenantDirectoryEntry": {
+      "title": "TenantDirectoryEntry",
+      "description": "Metadatos mínimos sin PII para resolver el portal de una consultora por subdominio desde cualquier dispositivo.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-z0-9\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "headquarters": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["activo", "prueba", "suspendido"] },
+        "domains": { "type": "array", "items": { "type": "string", "maxLength": 80 } },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "tenantId", "slug", "name", "headquarters", "status", "domains", "updatedAt"]
     }
   },
   "firestore": {
@@ -251,6 +312,14 @@
     "/tenantPayments/{paymentId}": {
       "schema": { "$ref": "#/entities/TenantPayment" },
       "description": "Pagos y comprobantes de consultoras SaaS administrados exclusivamente por el Backoffice maestro."
+    },
+    "/accessIndex/{hashId}": {
+      "schema": { "$ref": "#/entities/AccessIndexEntry" },
+      "description": "Índice ciego HMAC-SHA256 sin PII en texto claro para habilitar login multidispositivo sin permitir listado."
+    },
+    "/tenantDirectory/{slugId}": {
+      "schema": { "$ref": "#/entities/TenantDirectoryEntry" },
+      "description": "Directorio mínimo sin PII para resolver portales de consultoras por subdominio."
     }
   }
 }

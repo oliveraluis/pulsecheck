@@ -123,10 +123,10 @@ export function getFirebaseClientConfig<T extends Record<string, string>>(fallba
       apiKey,
       authDomain: readEnv('VITE_FIREBASE_AUTH_DOMAIN', `${projectId}.firebaseapp.com`),
       projectId,
-      storageBucket: readEnv('VITE_FIREBASE_STORAGE_BUCKET', `${projectId}.appspot.com`),
-      messagingSenderId: readEnv('VITE_FIREBASE_MESSAGING_SENDER_ID', fallback.messagingSenderId || ''),
-      appId: readEnv('VITE_FIREBASE_APP_ID', fallback.appId || ''),
-      firestoreDatabaseId: readEnv('VITE_FIREBASE_DATABASE_ID', fallback.firestoreDatabaseId || ''),
+      storageBucket: readEnv('VITE_FIREBASE_STORAGE_BUCKET', `${projectId}.firebasestorage.app`),
+      messagingSenderId: readEnv('VITE_FIREBASE_MESSAGING_SENDER_ID', ''),
+      appId: readEnv('VITE_FIREBASE_APP_ID', ''),
+      firestoreDatabaseId: readEnv('VITE_FIREBASE_DATABASE_ID', ''),
     };
   }
   return fallback;

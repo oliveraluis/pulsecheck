@@ -455,6 +455,7 @@ export async function requestServerCheckInOtp(params: {
   tenantId: string;
   userKey: string;
   email?: string;
+  emailEnc?: string;
   userName?: string;
   action: 'check_in' | 'check_out';
 }): Promise<ServerOtpRequestResult> {
@@ -612,6 +613,7 @@ export async function requestServerLoginOtp(params: {
   tenantId: string;
   userKey: string;
   email?: string;
+  emailEnc?: string;
   userName?: string;
 }): Promise<ServerOtpRequestResult> {
   try {

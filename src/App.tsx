@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   Activity,
@@ -46,6 +46,7 @@ import {
   makeSafeId,
   recordCheckIn,
   recordCheckOut,
+  resolveCrossDeviceTenant,
   reviewAdjustmentRequest,
   saveTenantPaymentToFirestore,
   saveTenantToFirestore,
@@ -56,8 +57,12 @@ import {
   subscribeEmployeeDirectory,
   subscribeSites,
   subscribeTeamMembers,
+  subscribeTenants,
   submitAdjustmentRequest,
+  syncCrossDeviceDirectory,
   formatDateLabel,
+  type SyncAccessIndexInput,
+  type SyncTenantDirectoryInput,
 } from './lib/firestoreService';
 import {
   encryptPiiBatch,
@@ -82,6 +87,7 @@ import {
   createDefaultTenants,
   resolveInitialTenantSlug,
   resolveSubdomainContext,
+  stripEnvSuffixFromSlug,
   tenantSubdomainUrl,
   type TenantWorkspace,
 } from './lib/tenantSeed';
@@ -92,6 +98,7 @@ import {
 } from './lib/timesheetEngine';
 import {
   ADMIN_EMAILS,
+  type AccessIndexEntry,
   type AdjustmentRequest,
   type AiEngineSource,
   type AttendanceRecord,
@@ -111,6 +118,7 @@ import {
   type SiteLocation,
   type SiteType,
   type TeamMember,
+  type TenantDirectoryEntry,
   type TenantLead,
   type TenantPayment,
   type TenantReportConfig,
@@ -340,6 +348,8 @@ export default function App() {
     return ctx.kind === 'not_found' ? ctx.requestedSlug : '';
   });
   const [prefillLeadSlug, setPrefillLeadSlug] = useState<string>('');
+  const [prefillLoginIdentifier, setPrefillLoginIdentifier] = useState<string>('');
+  const lastCrossDeviceSyncSigRef = useRef<string>('');
   const [workspacesByTenant, setWorkspacesByTenant] = useState<Record<string, TenantWorkspace>>(() =>
     loadSaasWorkspaces(loadSaasTenants())
   );
@@ -348,7 +358,10 @@ export default function App() {
     if (typeof window !== 'undefined') {
       const fromUrlOrHost = new URLSearchParams(window.location.search).get('tenant')?.trim().toLowerCase();
       if (fromUrlOrHost) {
-        const match = initialTenants.find((t) => t.slug === fromUrlOrHost || t.id === fromUrlOrHost);
+        const cleanSlug = stripEnvSuffixFromSlug(fromUrlOrHost);
+        const match = initialTenants.find(
+          (t) => t.slug === fromUrlOrHost || t.slug === cleanSlug || t.id === fromUrlOrHost
+        );
         if (match) return match.id;
       }
       const saved = window.localStorage.getItem(LS_ACTIVE_TENANT_KEY);
@@ -666,6 +679,38 @@ export default function App() {
       subscribeSites(isAdminUser, setFsSites, handleErr),
       subscribeAuditLogs(isAdminUser, user.uid, setFsAuditLogs, handleErr),
       subscribeEmployeeDirectory(isAdminUser, setFsDirectory, handleErr),
+      subscribeTenants(
+        isAdminUser,
+        (remoteTenants) => {
+          if (remoteTenants.length === 0) return;
+          setTenants((prev) => {
+            const byId = new Map(prev.map((t) => [t.id, t]));
+            for (const rt of remoteTenants) {
+              if (!rt.id) continue;
+              const existing = byId.get(rt.id);
+              const mergedStaff = (() => {
+                const map = new Map<string, TenantStaffAccount>();
+                for (const s of existing?.staffAccounts || []) map.set(s.email.toLowerCase(), s);
+                for (const s of rt.staffAccounts || []) map.set(s.email.toLowerCase(), s);
+                return Array.from(map.values());
+              })();
+              byId.set(
+                rt.id,
+                normalizeTenant({
+                  ...(existing || {}),
+                  ...rt,
+                  managerEmail: existing?.managerEmail || rt.managerEmail || APP_CONFIG.masterAdminEmail,
+                  managerPhone: existing?.managerPhone || rt.managerPhone || '',
+                  reportConfig: existing?.reportConfig || rt.reportConfig,
+                  staffAccounts: mergedStaff,
+                })
+              );
+            }
+            return Array.from(byId.values());
+          });
+        },
+        handleErr
+      ),
     ];
 
     return () => {
@@ -673,6 +718,297 @@ export default function App() {
       for (const u of unsubs) u();
     };
   }, [authReady, user, isAdminUser]);
+
+  const buildCrossDevicePayload = useCallback(
+    (
+      targetTenants: ConsultoraTenant[],
+      directoryByTenant: Record<string, EmployeeRecord[]>
+    ): { accessEntries: SyncAccessIndexInput[]; tenantEntries: SyncTenantDirectoryInput[] } => {
+      const accessEntries: SyncAccessIndexInput[] = [];
+      const tenantEntries: SyncTenantDirectoryInput[] = [];
+
+      for (const t of targetTenants) {
+        tenantEntries.push({
+          tenantId: t.id,
+          slug: t.slug,
+          name: t.name,
+          headquarters: t.headquarters,
+          status: t.status,
+          domains: t.domains || [],
+        });
+
+        // 1) Admin Maestro / Gerente
+        if (t.managerEmail && !t.managerEmail.includes('•')) {
+          accessEntries.push({
+            identifiers: [t.managerEmail, ...(t.managerPhone ? [t.managerPhone] : [])],
+            emailPlain: t.managerEmail,
+            emailEnc: t.managerEmailEnc,
+            emailMasked: t.managerEmailMasked || maskEmailLocal(t.managerEmail),
+            tenantId: t.id,
+            tenantSlug: t.slug,
+            tenantName: t.name,
+            role: 'master',
+            status: t.status === 'suspendido' ? 'inactivo' : 'activo',
+            displayName: t.managerName || 'Admin Maestro',
+            anonymizedId: `GER-${t.slug.toUpperCase().slice(0, 4)}`,
+            defaultSite: t.headquarters,
+            onboarded: true,
+          });
+        }
+
+        // 2) Legacy primary HR email
+        if (t.hrEmail && !t.hrEmail.includes('•')) {
+          accessEntries.push({
+            identifiers: [t.hrEmail],
+            emailPlain: t.hrEmail,
+            emailMasked: maskEmailLocal(t.hrEmail),
+            tenantId: t.id,
+            tenantSlug: t.slug,
+            tenantName: t.name,
+            role: 'rrhh',
+            status: t.status === 'suspendido' ? 'inactivo' : 'activo',
+            displayName: 'Recursos Humanos',
+            anonymizedId: 'RRHH-0001',
+            defaultSite: t.headquarters,
+            onboarded: true,
+          });
+        }
+
+        // 3) Provisioned RR.HH. & Líder/PM accounts
+        for (const staff of t.staffAccounts || []) {
+          if (!staff.email || staff.email.includes('•')) continue;
+          accessEntries.push({
+            identifiers: [staff.email, ...(staff.phone ? [staff.phone] : [])],
+            emailPlain: staff.email,
+            emailMasked: maskEmailLocal(staff.email),
+            tenantId: t.id,
+            tenantSlug: t.slug,
+            tenantName: t.name,
+            role: staff.role === 'rrhh' ? 'rrhh' : 'lider_pm',
+            status: t.status === 'suspendido' ? 'inactivo' : staff.status,
+            displayName: staff.fullName || (staff.role === 'rrhh' ? 'Recursos Humanos' : 'Líder / PM'),
+            anonymizedId:
+              staff.role === 'rrhh'
+                ? `RRHH-${staff.id.slice(-4).toUpperCase()}`
+                : `LID-${staff.id.slice(-4).toUpperCase()}`,
+            defaultSite: t.headquarters,
+            onboarded: true,
+          });
+        }
+
+        // 4) Collaborators in padrón
+        const dirList = directoryByTenant[t.id] || [];
+        for (const emp of dirList) {
+          const hashes = [emp.emailHash, emp.dniHash, emp.phoneHash].filter(
+            (h): h is string => Boolean(h && /^[a-f0-9]{32}$/.test(h))
+          );
+          const identifiers = [emp.email, emp.dni, emp.phone].filter(
+            (v): v is string => Boolean(v && v.trim().length >= 4 && !v.includes('•') && !v.includes('*'))
+          );
+          if (hashes.length === 0 && identifiers.length === 0) continue;
+          accessEntries.push({
+            identifiers,
+            hashes,
+            emailPlain: !emp.email.includes('•') && !emp.email.includes('*') ? emp.email : undefined,
+            emailEnc: emp.emailEnc,
+            emailMasked: emp.emailMasked || maskEmailLocal(emp.email),
+            tenantId: t.id,
+            tenantSlug: t.slug,
+            tenantName: t.name,
+            role: 'employee',
+            status: t.status === 'suspendido' ? 'inactivo' : emp.status,
+            displayName: emp.fullName,
+            anonymizedId: emp.anonymizedId,
+            employeeId: emp.id,
+            roleTitle: emp.roleTitle,
+            project: emp.project,
+            clientName: emp.clientName,
+            defaultSite: emp.defaultSite || 'Remoto',
+            chapter: emp.chapter,
+            chapterLead: emp.chapterLead,
+            squad: emp.squad,
+            standardDailyHours: emp.standardDailyHours,
+            onboarded: emp.onboarded,
+          });
+        }
+      }
+
+      return { accessEntries, tenantEntries };
+    },
+    []
+  );
+
+  // Automatic backfill & continuous sync of tenants, staffAccounts, and employeeDirectory to cross-device blind index
+  useEffect(() => {
+    if (!isAdminUser) return;
+    const directoryByTenant: Record<string, EmployeeRecord[]> = {};
+    for (const t of tenants) {
+      const wsDir = workspacesByTenant[t.id]?.directory || [];
+      if (t.id === 'idm_technology' && fsDirectory.length > 0) {
+        const merged = new Map<string, EmployeeRecord>();
+        for (const e of wsDir) merged.set(e.id, e);
+        for (const e of fsDirectory) merged.set(e.id, e);
+        directoryByTenant[t.id] = Array.from(merged.values());
+      } else {
+        directoryByTenant[t.id] = wsDir;
+      }
+    }
+
+    const sig = JSON.stringify({
+      fs: Boolean(user),
+      t: tenants.map((t) => [
+        t.id,
+        t.slug,
+        t.status,
+        t.hrEmail,
+        (t.staffAccounts || []).map((s) => `${s.id}:${s.email}:${s.status}`),
+      ]),
+      d: Object.entries(directoryByTenant).map(([tid, list]) => [
+        tid,
+        list.map((e) => `${e.id}:${e.status}:${e.onboarded}:${e.emailHash || e.email}`),
+      ]),
+    });
+
+    if (sig === lastCrossDeviceSyncSigRef.current) return;
+    lastCrossDeviceSyncSigRef.current = sig;
+
+    const { accessEntries, tenantEntries } = buildCrossDevicePayload(tenants, directoryByTenant);
+    void syncCrossDeviceDirectory({
+      accessEntries,
+      tenants: tenantEntries,
+      writeToFirestore: Boolean(user && isAdminUser),
+    });
+  }, [isAdminUser, user, tenants, workspacesByTenant, fsDirectory, buildCrossDevicePayload]);
+
+  const hydrateRemoteTenant = useCallback((remote: TenantDirectoryEntry): ConsultoraTenant => {
+    const existing = tenants.find((t) => t.id === remote.tenantId || t.slug === remote.slug);
+    if (existing) return existing;
+    const synthesized = normalizeTenant({
+      id: remote.tenantId,
+      slug: remote.slug,
+      name: remote.name,
+      headquarters: remote.headquarters || 'Oficina Principal',
+      status: remote.status,
+      domains: remote.domains && remote.domains.length > 0 ? remote.domains : [`${remote.slug}.pe`],
+      clients: ['Cliente Principal'],
+      plan: 'enterprise',
+      managerName: 'Admin Maestro',
+      managerEmail: '',
+      hrEmail: '',
+      createdAtIso: new Date().toISOString(),
+    });
+    setTenants((prev) => (prev.some((t) => t.id === synthesized.id) ? prev : [...prev, synthesized]));
+    setWorkspacesByTenant((prev) =>
+      prev[synthesized.id] ? prev : { ...prev, [synthesized.id]: buildWorkspaceForTenant(synthesized) }
+    );
+    return synthesized;
+  }, [tenants]);
+
+  const hydrateRemoteAccessUser = useCallback(
+    (entry: AccessIndexEntry): ConsultoraTenant => {
+      const tenant = hydrateRemoteTenant({
+        tenantId: entry.tenantId,
+        slug: entry.tenantSlug,
+        name: entry.tenantName,
+        headquarters: entry.defaultSite || 'Oficina Principal',
+        status: 'activo',
+        domains: [`${entry.tenantSlug}.pe`],
+      });
+
+      if (entry.role === 'employee') {
+        const empId = entry.employeeId || `emp_${entry.anonymizedId}`;
+        setWorkspacesByTenant((prev) => {
+          const base = prev[tenant.id] || buildWorkspaceForTenant(tenant);
+          const hasMember = base.members.some((m) => m.anonymizedId === entry.anonymizedId);
+          const hasEmp = base.directory.some((e) => e.id === empId || e.anonymizedId === entry.anonymizedId);
+          if (hasMember && hasEmp) return prev;
+          const nextMembers = hasMember
+            ? base.members
+            : [
+                ...base.members,
+                {
+                  id: `mem_${entry.anonymizedId}`,
+                  ownerUid: `remote_${tenant.id}`,
+                  anonymizedId: entry.anonymizedId,
+                  displayName: entry.displayName,
+                  roleTitle: entry.roleTitle || 'Consultor',
+                  project: entry.project || 'Asignación General',
+                  clientName: entry.clientName || tenant.clients[0] || 'Cliente Principal',
+                  chapter: entry.chapter,
+                  chapterLead: entry.chapterLead,
+                  squad: entry.squad || entry.project,
+                  standardDailyHours: entry.standardDailyHours || 8,
+                  weeklyHours: 0,
+                  status: 'pendiente' as const,
+                  currentSiteLabel: entry.defaultSite || 'Remoto',
+                  lastCheckInDisplay: '',
+                  isPrimaryDemoUser: false,
+                },
+              ];
+          const nextDirectory = hasEmp
+            ? base.directory
+            : [
+                ...base.directory,
+                {
+                  id: empId,
+                  ownerUid: `remote_${tenant.id}`,
+                  tenantId: tenant.id,
+                  anonymizedId: entry.anonymizedId,
+                  dni: '••••••',
+                  fullName: entry.displayName,
+                  email: entry.emailMasked || 'tu correo corporativo',
+                  emailEnc: entry.emailEnc,
+                  emailMasked: entry.emailMasked,
+                  phone: '••••••',
+                  birthDate: '',
+                  piiEncrypted: Boolean(entry.emailEnc),
+                  roleTitle: entry.roleTitle || 'Consultor',
+                  project: entry.project || 'Asignación General',
+                  clientName: entry.clientName || tenant.clients[0] || 'Cliente Principal',
+                  defaultSite: entry.defaultSite || 'Remoto',
+                  contractType: 'Planilla',
+                  startDate: '',
+                  chapter: entry.chapter,
+                  chapterLead: entry.chapterLead,
+                  squad: entry.squad || entry.project,
+                  standardDailyHours: entry.standardDailyHours || 8,
+                  onboarded: Boolean(entry.onboarded),
+                  preferredVerification: 'otp' as PreferredVerification,
+                  status: entry.status,
+                },
+              ];
+          return {
+            ...prev,
+            [tenant.id]: {
+              ...base,
+              members: nextMembers,
+              directory: nextDirectory,
+            },
+          };
+        });
+      }
+
+      setActiveTenantId(tenant.id);
+      return tenant;
+    },
+    [hydrateRemoteTenant]
+  );
+
+  // If ?tenant=... wasn't found locally on a brand-new device, check Firestore /tenantDirectory/{slug}
+  useEffect(() => {
+    if (user || otpSession || unauthView !== 'not_found' || !unknownSlug) return;
+    let active = true;
+    void resolveCrossDeviceTenant(unknownSlug).then((remote) => {
+      if (!active || !remote) return;
+      const hydrated = hydrateRemoteTenant(remote);
+      setActiveTenantId(hydrated.id);
+      setUnknownSlug('');
+      setUnauthView('login');
+    });
+    return () => {
+      active = false;
+    };
+  }, [user, otpSession, unauthView, unknownSlug, hydrateRemoteTenant]);
 
   const currentMember = useMemo(() => {
     if (user && activeTenant.id === 'idm_technology') {
@@ -1589,6 +1925,16 @@ export default function App() {
       };
     });
 
+    // Immediately sync newly created/imported collaborators to cross-device blind index
+    const { accessEntries, tenantEntries } = buildCrossDevicePayload([activeTenant], {
+      [activeTenant.id]: created,
+    });
+    void syncCrossDeviceDirectory({
+      accessEntries,
+      tenants: tenantEntries,
+      writeToFirestore: Boolean(usingFirestore && isAdminUser),
+    });
+
     pushToast(
       'success',
       `${created.length} ${created.length === 1 ? 'colaborador registrado' : 'colaboradores registrados'}${encryptedBundles ? ' con cifrado AES-256-GCM.' : '.'}`
@@ -1695,12 +2041,19 @@ export default function App() {
         }
       }
 
+      const { accessEntries, tenantEntries } = buildCrossDevicePayload([newTenant], {});
+      void syncCrossDeviceDirectory({
+        accessEntries,
+        tenants: tenantEntries,
+        writeToFirestore: Boolean(usingFirestore && isAdminUser),
+      });
+
       pushToast(
         'success',
         `Consultora "${newTenant.name}" activa en ${tenantSubdomainUrl(newTenant.slug)} (${SAAS_PLAN_DEFAULTS[newTenant.plan].label}).`
       );
     },
-    [usingFirestore, isAdminUser, otpSession, user, pushToast]
+    [usingFirestore, isAdminUser, otpSession, user, buildCrossDevicePayload, pushToast]
   );
 
   const handleAddTenantStaff = useCallback(
@@ -1717,17 +2070,23 @@ export default function App() {
         createdBy: otpSession?.email || user?.email || activeTenant.managerEmail,
         createdAtIso: nowIso,
       };
+      const updatedTenant: ConsultoraTenant = {
+        ...activeTenant,
+        hrEmail: activeTenant.hrEmail || (input.role === 'rrhh' ? newStaff.email : activeTenant.hrEmail),
+        staffAccounts: [newStaff, ...(activeTenant.staffAccounts || [])],
+      };
       setTenants((prev) =>
-        prev.map((t) => {
-          if (t.id !== activeTenant.id) return t;
-          const existing = t.staffAccounts || [];
-          return {
-            ...t,
-            hrEmail: t.hrEmail || (input.role === 'rrhh' ? newStaff.email : t.hrEmail),
-            staffAccounts: [newStaff, ...existing],
-          };
-        })
+        prev.map((t) => (t.id === activeTenant.id ? updatedTenant : t))
       );
+      if (usingFirestore && isAdminUser) {
+        void saveTenantToFirestore(updatedTenant).catch(() => {});
+      }
+      const { accessEntries, tenantEntries } = buildCrossDevicePayload([updatedTenant], {});
+      void syncCrossDeviceDirectory({
+        accessEntries,
+        tenants: tenantEntries,
+        writeToFirestore: Boolean(usingFirestore && isAdminUser),
+      });
       updateActiveWorkspace((prev) => ({
         ...prev,
         auditLogs: [
@@ -1747,10 +2106,20 @@ export default function App() {
       }));
       pushToast(
         'success',
-        `${input.role === 'rrhh' ? 'Cuenta RR.HH.' : 'Cuenta Líder / PM'} habilitada para ${input.fullName}.`
+        `${input.role === 'rrhh' ? 'Cuenta RR.HH.' : 'Cuenta Líder / PM'} habilitada para ${input.fullName} (sincronizada multidispositivo).`
       );
     },
-    [isMasterAdminUser, otpSession, user, activeTenant.id, activeTenant.managerEmail, updateActiveWorkspace, pushToast]
+    [
+      isMasterAdminUser,
+      usingFirestore,
+      isAdminUser,
+      otpSession,
+      user,
+      activeTenant,
+      buildCrossDevicePayload,
+      updateActiveWorkspace,
+      pushToast,
+    ]
   );
 
   const handleToggleTenantStaffStatus = useCallback(
@@ -1759,18 +2128,24 @@ export default function App() {
       const target = (activeTenant.staffAccounts || []).find((s) => s.id === staffId);
       if (!target) return;
       const nextStatus: 'activo' | 'inactivo' = target.status === 'activo' ? 'inactivo' : 'activo';
+      const updatedTenant: ConsultoraTenant = {
+        ...activeTenant,
+        staffAccounts: (activeTenant.staffAccounts || []).map((s) =>
+          s.id === staffId ? { ...s, status: nextStatus } : s
+        ),
+      };
       setTenants((prev) =>
-        prev.map((t) =>
-          t.id === activeTenant.id
-            ? {
-                ...t,
-                staffAccounts: (t.staffAccounts || []).map((s) =>
-                  s.id === staffId ? { ...s, status: nextStatus } : s
-                ),
-              }
-            : t
-        )
+        prev.map((t) => (t.id === activeTenant.id ? updatedTenant : t))
       );
+      if (usingFirestore && isAdminUser) {
+        void saveTenantToFirestore(updatedTenant).catch(() => {});
+      }
+      const { accessEntries, tenantEntries } = buildCrossDevicePayload([updatedTenant], {});
+      void syncCrossDeviceDirectory({
+        accessEntries,
+        tenants: tenantEntries,
+        writeToFirestore: Boolean(usingFirestore && isAdminUser),
+      });
       updateActiveWorkspace((prev) => ({
         ...prev,
         auditLogs: [
@@ -1793,7 +2168,17 @@ export default function App() {
         `${target.fullName}: cuenta ${nextStatus === 'activo' ? 'reactivada' : 'suspendida'}.`
       );
     },
-    [isMasterAdminUser, activeTenant.id, activeTenant.staffAccounts, otpSession, user, updateActiveWorkspace, pushToast]
+    [
+      isMasterAdminUser,
+      usingFirestore,
+      isAdminUser,
+      activeTenant,
+      otpSession,
+      user,
+      buildCrossDevicePayload,
+      updateActiveWorkspace,
+      pushToast,
+    ]
   );
 
   const handleExtendTrial = useCallback(
@@ -2066,8 +2451,20 @@ export default function App() {
           tenants={tenants}
           exchangeRate={simulatorConfig.exchangeRate}
           initialRequestedSlug={prefillLeadSlug}
-          onOpenLogin={(tenantId) => {
+          onOpenLogin={(tenantId, initialIdentifier) => {
             if (tenantId) setActiveTenantId(tenantId);
+            setPrefillLoginIdentifier(initialIdentifier || '');
+            setUnauthView('login');
+          }}
+          onResolvedRemoteTenant={(remote) => {
+            const hydrated = hydrateRemoteTenant(remote);
+            setActiveTenantId(hydrated.id);
+            setPrefillLoginIdentifier('');
+            setUnauthView('login');
+          }}
+          onResolvedRemoteUser={(entry, typedIdentifier) => {
+            hydrateRemoteAccessUser(entry);
+            setPrefillLoginIdentifier(typedIdentifier);
             setUnauthView('login');
           }}
           onSimulateUnknownSubdomain={(slug) => {
@@ -2086,6 +2483,8 @@ export default function App() {
         tenants={tenants}
         activeTenant={activeTenant}
         onSelectTenant={(tenantId) => setActiveTenantId(tenantId)}
+        onResolvedRemoteUser={hydrateRemoteAccessUser}
+        initialIdentifier={prefillLoginIdentifier}
         directory={effectiveDirectory}
         signingInGoogle={signingIn}
         googleError={authError}
@@ -2093,6 +2492,7 @@ export default function App() {
         onOtpAuthenticated={handleOtpAuthenticated}
         onBackHome={() => {
           clearTenantQueryParam();
+          setPrefillLoginIdentifier('');
           setUnauthView('landing');
         }}
       />
@@ -2396,6 +2796,7 @@ export default function App() {
         tenantId={activeTenant.id}
         userKey={currentUserKey || displayName}
         userEmail={displayEmail}
+        userEmailEnc={otpSession?.emailEnc}
         userLabel={displayEmail || displayName}
         preferredVerification={currentUserPreferredVerification}
         onConfirm={handleBiometricConfirm}
