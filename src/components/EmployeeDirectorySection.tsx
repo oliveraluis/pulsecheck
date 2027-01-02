@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   ChevronDown,
   Download,
@@ -27,6 +28,7 @@ import {
   maskPhoneLocal,
   type DecryptedPiiItem,
 } from '../lib/piiCrypto';
+import { checkEmailDomainAdvisory } from '../lib/saasPlans';
 import { getDefaultActivitiesForShift } from '../lib/timesheetEngine';
 import type { DailyActivityEntry, EmployeeRecord } from '../types';
 
@@ -45,6 +47,8 @@ interface EmployeeDirectorySectionProps {
   decryptRole?: 'PLATFORM_OWNER' | 'ADMIN_MAESTRO' | 'ADMIN_RRHH';
   availableClients?: string[];
   availableSites?: string[];
+  tenantDomains?: string[];
+  openManualSignal?: number;
   planLabel?: string;
   maxConsultants?: number;
   currentConsultants?: number;
@@ -63,6 +67,8 @@ export const EmployeeDirectorySection: React.FC<EmployeeDirectorySectionProps> =
   decryptRole = 'ADMIN_RRHH',
   availableClients,
   availableSites,
+  tenantDomains = [],
+  openManualSignal = 0,
   planLabel,
   maxConsultants,
   currentConsultants,
@@ -105,6 +111,17 @@ export const EmployeeDirectorySection: React.FC<EmployeeDirectorySectionProps> =
   const [contractType, setContractType] = useState('Planilla');
   const [startDate, setStartDate] = useState('');
   const [manualError, setManualError] = useState('');
+
+  useEffect(() => {
+    if (openManualSignal > 0 && isAdminUser) {
+      setShowManual(true);
+    }
+  }, [openManualSignal, isAdminUser]);
+
+  const emailDomainAdvisory = useMemo(
+    () => checkEmailDomainAdvisory(email, tenantDomains),
+    [email, tenantDomains]
+  );
 
   // Inline template editor state (desktop RR.HH.)
   const [editingTemplateEmp, setEditingTemplateEmp] = useState<EmployeeRecord | null>(null);
@@ -338,27 +355,26 @@ export const EmployeeDirectorySection: React.FC<EmployeeDirectorySectionProps> =
   const mobileRemaining = Math.max(0, filteredEmployees.length - mobileEmployees.length);
 
   return (
-    <section className="rounded-2xl sm:rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
+    <section className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] overflow-hidden">
       {/* Header + Actions (Excel template & import strictly hidden on mobile < md) */}
-      <div className="px-4 sm:px-6 py-4 border-b border-[#DFE1E6] dark:border-[#38414A] space-y-3.5">
+      <div className="px-4 sm:px-6 py-4 border-b border-[#E4E6EB] dark:border-[#38414A] space-y-3.5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
               <Lock className="h-3.5 w-3.5 text-[#00875A] dark:text-[#4BCE97] shrink-0" />
-              <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                <span className="md:hidden">Directorio de consultores</span>
-                <span className="hidden md:inline">Padrón de colaboradores (PII cifrada AES-256-GCM)</span>
+              <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#E2E8F0]">
+                <span className="md:hidden">Directorio de colaboradores</span>
+                <span className="hidden md:inline">Padrón de colaboradores</span>
               </h2>
             </div>
             <p className="hidden md:block text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
-              DNI, correo, teléfono y nacimiento protegidos y enmascarados por defecto.
+              Datos personales protegidos y enmascarados por defecto.
               {typeof maxConsultants === 'number' && (
                 <>
                   {' · '}
-                  <span className="font-mono tabular-nums font-medium text-[#172B4D] dark:text-[#B6C2CF]">
+                  <span className="font-mono tabular-nums font-medium text-[#172B4D] dark:text-[#E2E8F0]">
                     {effectiveUsed}/{maxConsultants} consultores
                   </span>
-                  {' (sin contar RR.HH. ni Gerente)'}
                 </>
               )}
             </p>
@@ -369,7 +385,7 @@ export const EmployeeDirectorySection: React.FC<EmployeeDirectorySectionProps> =
               <button
                 type="button"
                 onClick={() => setShowManual((p) => !p)}
-                className="flex-1 md:flex-none inline-flex items-center justify-center gap-1.5 rounded-lg md:rounded-md bg-[#0052CC] dark:bg-[#579DFF] md:bg-transparent md:dark:bg-transparent md:border md:border-[#DFE1E6] md:dark:border-[#38414A] px-3.5 py-2 text-xs font-semibold md:font-medium text-white dark:text-[#1D2125] md:text-[#172B4D] md:dark:text-[#B6C2CF] md:hover:bg-[#F4F5F7] md:dark:hover:bg-[#2C333A] transition min-h-[44px] md:min-h-[38px] whitespace-nowrap"
+                className="flex-1 md:flex-none inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] md:bg-transparent md:dark:bg-transparent md:border md:border-[#E4E6EB] md:dark:border-[#38414A] px-3.5 py-2 text-xs font-semibold md:font-medium text-white dark:text-[#1D2125] md:text-[#172B4D] md:dark:text-[#E2E8F0] md:hover:bg-[#F7F8FA] md:dark:hover:bg-[#2C333A] transition min-h-[44px] md:min-h-[38px] whitespace-nowrap"
               >
                 <Plus className="h-3.5 w-3.5" />
                 {showManual ? 'Cerrar alta' : 'Alta manual'}
@@ -379,17 +395,17 @@ export const EmployeeDirectorySection: React.FC<EmployeeDirectorySectionProps> =
                 type="button"
                 disabled={revealing || employees.length === 0}
                 onClick={handleToggleReveal}
-                className="inline-flex items-center justify-center gap-1.5 rounded-lg md:rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#EBECF0] dark:hover:bg-[#2C333A] transition min-h-[44px] md:min-h-[38px] disabled:opacity-50 whitespace-nowrap"
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#E2E8F0] hover:bg-[#EBECF0] dark:hover:bg-[#2C333A] transition min-h-[44px] md:min-h-[38px] disabled:opacity-50 whitespace-nowrap"
               >
                 {piiRevealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                {revealing ? 'Descifrando…' : piiRevealed ? 'Ocultar PII' : 'Revelar PII'}
+                {revealing ? 'Cargando…' : piiRevealed ? 'Ocultar datos' : 'Ver datos'}
               </button>
 
               {/* Desktop-only bulk Excel operations */}
               <button
                 type="button"
                 onClick={downloadEmployeesTemplateExcel}
-                className="hidden md:inline-flex items-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#EBECF0] dark:hover:bg-[#2C333A] transition min-h-[38px] whitespace-nowrap"
+                className="hidden md:inline-flex items-center gap-1.5 rounded-lg border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#E2E8F0] hover:bg-[#EBECF0] dark:hover:bg-[#2C333A] transition min-h-[38px] whitespace-nowrap"
               >
                 <Download className="h-3.5 w-3.5" />
                 Plantilla Excel
@@ -405,7 +421,7 @@ export const EmployeeDirectorySection: React.FC<EmployeeDirectorySectionProps> =
               <button
                 type="button"
                 onClick={() => fileRef.current?.click()}
-                className="hidden md:inline-flex items-center gap-1.5 rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-3 py-2 text-xs font-medium text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[38px] whitespace-nowrap"
+                className="hidden md:inline-flex items-center gap-1.5 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] px-3 py-2 text-xs font-medium text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[38px] whitespace-nowrap"
               >
                 <Upload className="h-3.5 w-3.5" />
                 Importar Excel
@@ -423,7 +439,7 @@ export const EmployeeDirectorySection: React.FC<EmployeeDirectorySectionProps> =
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Buscar por nombre, cliente, DNI o correo…"
-              className="w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] pl-9 pr-9 py-2 text-xs text-[#172B4D] dark:text-[#B6C2CF] min-h-[44px] sm:min-h-[38px] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B]"
+              className="w-full rounded-xl border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] pl-9 pr-9 py-2 text-xs text-[#172B4D] dark:text-[#E2E8F0] min-h-[44px] sm:min-h-[38px] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B]"
             />
             {searchQuery && (
               <button
@@ -697,6 +713,13 @@ export const EmployeeDirectorySection: React.FC<EmployeeDirectorySectionProps> =
               {importing ? 'Guardando…' : 'Registrar colaborador'}
             </button>
           </div>
+
+          {emailDomainAdvisory.mismatch && (
+            <div className="rounded-lg border border-[#FF991F]/40 bg-[#FF991F]/8 px-3 py-2 text-[11px] text-[#974F0C] dark:text-[#F5CD47] flex items-start gap-2">
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+              <span>{emailDomainAdvisory.message}</span>
+            </div>
+          )}
 
           {manualError && (
             <p className="text-xs text-[#DE350B] dark:text-[#F87168]">{manualError}</p>

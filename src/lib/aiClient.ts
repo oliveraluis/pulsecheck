@@ -96,3 +96,28 @@ export async function fetchExecutiveSummaryWithAI(payload: {
   return response.json();
 }
 
+export async function draftAuditReasonWithAI(payload: {
+  targetLabel: string;
+  category: 'consultora' | 'plan' | 'pago' | 'configuracion' | 'acceso';
+  changes: Array<{ field: string; before: string; after: string }>;
+}): Promise<{ reason: string; source: AiEngineSource }> {
+  const response = await fetch('/api/ai/draft-audit-reason', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = (await response.json().catch(() => ({}))) as {
+    reason?: string;
+    source?: AiEngineSource;
+    error?: string;
+  };
+  if (!response.ok || !data.reason) {
+    throw new Error(data.error || 'No se pudo redactar el motivo con IA.');
+  }
+  return {
+    reason: data.reason,
+    source: data.source || 'gemini',
+  };
+}
+
+

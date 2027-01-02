@@ -188,46 +188,49 @@ service cloud.firestore {
 
     function isValidEmployee(data) {
       return data.keys().hasAll([
-        'ownerUid', 'anonymizedId', 'dni', 'fullName', 'email', 'phone',
-        'birthDate', 'roleTitle', 'project', 'clientName', 'defaultSite',
+        'ownerUid', 'anonymizedId', 'fullName',
+        'dniEnc', 'emailEnc', 'phoneEnc',
+        'dniMasked', 'emailMasked', 'phoneMasked', 'piiEncrypted',
+        'roleTitle', 'project', 'clientName', 'defaultSite',
         'contractType', 'startDate', 'onboarded', 'preferredVerification',
         'status', 'createdAt', 'updatedAt'
       ]) && data.keys().hasOnly([
-        'ownerUid', 'tenantId', 'anonymizedId', 'dni', 'fullName', 'email', 'phone',
-        'birthDate', 'dniEnc', 'emailEnc', 'phoneEnc', 'birthDateEnc',
+        'ownerUid', 'tenantId', 'anonymizedId', 'fullName',
+        'dniEnc', 'emailEnc', 'phoneEnc', 'birthDateEnc',
         'dniMasked', 'emailMasked', 'phoneMasked', 'birthDateMasked',
         'dniHash', 'emailHash', 'phoneHash', 'piiEncrypted',
         'roleTitle', 'project', 'clientName', 'defaultSite',
-        'contractType', 'startDate', 'onboarded', 'preferredVerification',
+        'contractType', 'startDate', 'chapter', 'chapterLead', 'squad',
+        'standardDailyHours', 'onboarded', 'preferredVerification',
         'status', 'createdAt', 'updatedAt'
       ])
       && isValidId(data.ownerUid)
       && isOptionalString(data, 'tenantId', 80)
       && isValidString(data.anonymizedId, 3, 40)
       && data.anonymizedId.matches('^[a-zA-Z0-9_\\-]+$')
-      && isValidString(data.dni, 6, 20)
       && isValidString(data.fullName, 2, 120)
-      && isValidString(data.email, 5, 120)
-      && isValidString(data.phone, 6, 30)
-      && isValidString(data.birthDate, 0, 20)
-      && isOptionalString(data, 'dniEnc', 400)
-      && isOptionalString(data, 'emailEnc', 400)
-      && isOptionalString(data, 'phoneEnc', 400)
-      && isOptionalString(data, 'birthDateEnc', 400)
-      && isOptionalString(data, 'dniMasked', 40)
-      && isOptionalString(data, 'emailMasked', 120)
-      && isOptionalString(data, 'phoneMasked', 40)
+      && isValidString(data.dniEnc, 12, 400) && data.dniEnc.matches('^enc:v1:.*')
+      && isValidString(data.emailEnc, 12, 400) && data.emailEnc.matches('^enc:v1:.*')
+      && isValidString(data.phoneEnc, 12, 400) && data.phoneEnc.matches('^enc:v1:.*')
+      && (!('birthDateEnc' in data) || data.birthDateEnc == '' || (isValidString(data.birthDateEnc, 12, 400) && data.birthDateEnc.matches('^enc:v1:.*')))
+      && isValidString(data.dniMasked, 3, 40)
+      && isValidString(data.emailMasked, 5, 120)
+      && isValidString(data.phoneMasked, 4, 40)
       && isOptionalString(data, 'birthDateMasked', 40)
       && isOptionalString(data, 'dniHash', 128)
       && isOptionalString(data, 'emailHash', 128)
       && isOptionalString(data, 'phoneHash', 128)
-      && (!('piiEncrypted' in data) || data.piiEncrypted is bool)
+      && data.piiEncrypted == true
       && isValidString(data.roleTitle, 0, 80)
       && isValidString(data.project, 0, 100)
       && isValidString(data.clientName, 0, 100)
       && isValidString(data.defaultSite, 0, 120)
       && isValidString(data.contractType, 0, 40)
       && isValidString(data.startDate, 0, 20)
+      && isOptionalString(data, 'chapter', 80)
+      && isOptionalString(data, 'chapterLead', 100)
+      && isOptionalString(data, 'squad', 100)
+      && (!('standardDailyHours' in data) || (data.standardDailyHours is number && data.standardDailyHours >= 1 && data.standardDailyHours <= 24))
       && data.onboarded is bool
       && data.preferredVerification in ['otp', 'device']
       && data.status in ['pendiente_activacion', 'activo', 'inactivo']
@@ -246,7 +249,8 @@ service cloud.firestore {
         'monthlyFeeUsd', 'status', 'billingStatus', 'trialStartedAtIso',
         'trialEndsAtIso', 'nextBillingDateIso', 'managerName',
         'managerEmailMasked', 'managerPhoneMasked', 'managerEmailEnc', 'managerPhoneEnc',
-        'hrEmail', 'staffAccounts', 'createdAtIso', 'updatedAt'
+        'hrEmail', 'hrEmailMasked', 'hrEmailEnc', 'hrEmailHash',
+        'staffAccounts', 'hrOnboarded', 'contract', 'createdAtIso', 'updatedAt'
       ])
       && isValidId(data.ownerUid)
       && isValidString(data.slug, 2, 40)
@@ -273,7 +277,12 @@ service cloud.firestore {
       && isOptionalString(data, 'managerEmailEnc', 400)
       && isOptionalString(data, 'managerPhoneEnc', 400)
       && isValidString(data.hrEmail, 0, 120)
+      && isOptionalString(data, 'hrEmailMasked', 120)
+      && isOptionalString(data, 'hrEmailEnc', 400)
+      && isOptionalString(data, 'hrEmailHash', 128)
       && (!('staffAccounts' in data) || (data.staffAccounts is list && data.staffAccounts.size() <= 30))
+      && (!('hrOnboarded' in data) || data.hrOnboarded is bool)
+      && (!('contract' in data) || (data.contract is map && data.contract.size() <= 20))
       && isValidString(data.createdAtIso, 10, 40)
       && data.updatedAt == request.time;
     }
@@ -287,13 +296,13 @@ service cloud.firestore {
         'status', 'displayName', 'anonymizedId', 'employeeId',
         'emailEnc', 'emailMasked', 'roleTitle', 'project', 'clientName',
         'defaultSite', 'chapter', 'chapterLead', 'squad',
-        'standardDailyHours', 'onboarded', 'updatedAt'
+        'standardDailyHours', 'onboarded', 'memberships', 'updatedAt'
       ])
       && isValidId(data.ownerUid)
       && isValidId(data.tenantId)
       && isValidSlugId(data.tenantSlug)
       && isValidString(data.tenantName, 2, 120)
-      && data.role in ['master', 'rrhh', 'lider_pm', 'employee']
+      && data.role in ['master', 'rrhh', 'lider_pm', 'employee', 'platform_support']
       && data.status in ['pendiente_activacion', 'activo', 'inactivo']
       && isValidString(data.displayName, 2, 120)
       && isValidString(data.anonymizedId, 3, 40)
@@ -310,6 +319,7 @@ service cloud.firestore {
       && isOptionalString(data, 'squad', 100)
       && (!('standardDailyHours' in data) || (data.standardDailyHours is number && data.standardDailyHours >= 1 && data.standardDailyHours <= 24))
       && (!('onboarded' in data) || data.onboarded is bool)
+      && (!('memberships' in data) || (data.memberships is list && data.memberships.size() >= 1 && data.memberships.size() <= 10 && data.memberships[0] is map))
       && data.updatedAt == request.time;
     }
 
@@ -336,17 +346,20 @@ service cloud.firestore {
         'operationNumber', 'paidAtIso', 'notes', 'status', 'createdAtIso', 'updatedAt'
       ]) && data.keys().hasOnly([
         'ownerUid', 'tenantId', 'tenantName', 'plan', 'billingCycle',
-        'periodLabel', 'consultantCount', 'amountUsd', 'exchangeRate', 'amountPen', 'method',
+        'periodLabel', 'periodStartIso', 'periodEndIso', 'consultantCount', 'amountUsd', 'exchangeRate', 'amountPen', 'method',
         'operationNumber', 'paidAtIso', 'notes', 'receiptDataUrl',
-        'receiptFileName', 'receiptSizeKb', 'status', 'verifiedBy',
-        'verifiedAtIso', 'createdAtIso', 'updatedAt'
+        'receiptFileName', 'receiptSizeKb', 'status',
+        'reviewedBy', 'reviewedAtIso', 'reviewOutcome', 'reviewNote', 'reviewAuthMethod',
+        'verifiedBy', 'verifiedAtIso', 'finalAuthMethod', 'createdAtIso', 'updatedAt'
       ])
       && isValidId(data.ownerUid)
       && isValidId(data.tenantId)
       && isValidString(data.tenantName, 2, 120)
       && data.plan in ['freemium', 'starter', 'growth', 'enterprise', 'corporativo']
       && data.billingCycle in ['mensual', 'anual']
-      && isValidString(data.periodLabel, 0, 60)
+      && isValidString(data.periodLabel, 0, 80)
+      && isOptionalString(data, 'periodStartIso', 20)
+      && isOptionalString(data, 'periodEndIso', 20)
       && (!('consultantCount' in data) || (data.consultantCount is number && data.consultantCount >= 1 && data.consultantCount <= 10000))
       && data.amountUsd is number && data.amountUsd >= 0 && data.amountUsd <= 200000
       && data.exchangeRate is number && data.exchangeRate >= 1 && data.exchangeRate <= 20
@@ -358,10 +371,157 @@ service cloud.firestore {
       && isOptionalString(data, 'receiptDataUrl', 480000)
       && isOptionalString(data, 'receiptFileName', 100)
       && (!('receiptSizeKb' in data) || (data.receiptSizeKb is number && data.receiptSizeKb >= 0 && data.receiptSizeKb <= 500))
-      && data.status in ['pendiente_verificacion', 'verificado', 'rechazado']
+      && data.status in ['pendiente_verificacion', 'revisado_soporte', 'verificado', 'rechazado']
+      && isOptionalString(data, 'reviewedBy', 120)
+      && isOptionalString(data, 'reviewedAtIso', 40)
+      && (!('reviewOutcome' in data) || data.reviewOutcome in ['conforme', 'observado'])
+      && isOptionalString(data, 'reviewNote', 300)
+      && isOptionalString(data, 'reviewAuthMethod', 40)
       && isOptionalString(data, 'verifiedBy', 100)
       && isOptionalString(data, 'verifiedAtIso', 40)
+      && isOptionalString(data, 'finalAuthMethod', 40)
       && isValidString(data.createdAtIso, 10, 40)
+      && data.updatedAt == request.time;
+    }
+
+    function isValidPlatformConfig(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'exchangeRate', 'igvRatePercent', 'defaultTrialDays',
+        'defaultSiteOptions', 'planOverrides', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'exchangeRate', 'igvRatePercent', 'defaultTrialDays',
+        'defaultSiteOptions', 'planOverrides', 'legalProvider', 'updatedBy', 'updatedAtIso', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && data.exchangeRate is number && data.exchangeRate >= 1 && data.exchangeRate <= 20
+      && data.igvRatePercent is number && data.igvRatePercent >= 0 && data.igvRatePercent <= 40
+      && data.defaultTrialDays is number && data.defaultTrialDays >= 1 && data.defaultTrialDays <= 365
+      && data.defaultSiteOptions is list && data.defaultSiteOptions.size() >= 1 && data.defaultSiteOptions.size() <= 12
+      && data.planOverrides is map && data.planOverrides.size() <= 10
+      && (!('legalProvider' in data) || (data.legalProvider is map && data.legalProvider.size() <= 12))
+      && isOptionalString(data, 'updatedBy', 120)
+      && isOptionalString(data, 'updatedAtIso', 40)
+      && data.updatedAt == request.time;
+    }
+
+    function isValidPlatformAuditLog(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'timestampIso', 'actorEmail', 'category',
+        'targetId', 'targetLabel', 'action', 'reason', 'changes', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'timestampIso', 'actorEmail', 'category',
+        'targetId', 'targetLabel', 'action', 'reason', 'changes', 'createdAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.timestampIso, 10, 40)
+      && isValidString(data.actorEmail, 3, 120)
+      && data.category in ['consultora', 'plan', 'pago', 'configuracion', 'acceso', 'contrato', 'soporte', 'gobierno', 'release']
+      && isValidString(data.targetId, 1, 120)
+      && isValidString(data.targetLabel, 1, 140)
+      && isValidString(data.action, 3, 80)
+      && isValidString(data.reason, 0, 300)
+      && data.changes is list && data.changes.size() <= 20
+      && data.createdAt == request.time;
+    }
+
+    function isValidPlatformSupport(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'fullName', 'emailMasked', 'roleLabel', 'status', 'createdBy', 'createdAtIso', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'fullName', 'emailMasked', 'emailEnc', 'emailHash',
+        'phoneMasked', 'phoneEnc', 'phoneHash', 'roleLabel', 'status',
+        'createdBy', 'createdAtIso', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.fullName, 2, 120)
+      && isValidString(data.emailMasked, 5, 120)
+      && isOptionalString(data, 'emailEnc', 400)
+      && isOptionalString(data, 'emailHash', 128)
+      && isOptionalString(data, 'phoneMasked', 40)
+      && isOptionalString(data, 'phoneEnc', 400)
+      && isOptionalString(data, 'phoneHash', 128)
+      && isValidString(data.roleLabel, 2, 80)
+      && data.status in ['activo', 'suspendido']
+      && isValidString(data.createdBy, 2, 120)
+      && isValidString(data.createdAtIso, 10, 40)
+      && data.updatedAt == request.time;
+    }
+
+    function isValidIsoControl(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'standard', 'code', 'domain', 'title', 'status',
+        'evidenceNote', 'ardIds', 'updatedBy', 'updatedAtIso', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'standard', 'code', 'domain', 'title', 'status',
+        'evidenceNote', 'ardIds', 'updatedBy', 'updatedAtIso', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && data.standard in ['ISO_27001', 'ISO_27701', 'ISO_9001', 'ISO_25010']
+      && isValidString(data.code, 2, 30)
+      && isValidString(data.domain, 2, 80)
+      && isValidString(data.title, 4, 180)
+      && data.status in ['cumple', 'en_progreso', 'pendiente']
+      && isValidString(data.evidenceNote, 0, 400)
+      && data.ardIds is list && data.ardIds.size() <= 15
+      && isValidString(data.updatedBy, 2, 120)
+      && isValidString(data.updatedAtIso, 10, 40)
+      && data.updatedAt == request.time;
+    }
+
+    function isValidArdItem(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'code', 'status', 'audience', 'togafPhase',
+        'isoStandards', 'providers', 'title', 'scenario', 'solution',
+        'hrBenefit', 'technicalBacking', 'updatedBy', 'updatedAtIso', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'code', 'status', 'audience', 'togafPhase',
+        'isoStandards', 'providers', 'title', 'scenario', 'solution',
+        'hrBenefit', 'technicalBacking', 'updatedBy', 'updatedAtIso', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.code, 5, 16)
+      && data.code.matches('^ARD-[0-9]{3,4}$')
+      && data.status in ['activo', 'archivado']
+      && data.audience in ['rrhh', 'operaciones', 'arquitectura']
+      && isValidString(data.togafPhase, 3, 60)
+      && data.isoStandards is list && data.isoStandards.size() >= 1 && data.isoStandards.size() <= 4
+      && data.providers is list && data.providers.size() <= 8
+      && isValidString(data.title, 4, 160)
+      && isValidString(data.scenario, 4, 500)
+      && isValidString(data.solution, 4, 600)
+      && isValidString(data.hrBenefit, 4, 400)
+      && isValidString(data.technicalBacking, 4, 500)
+      && isValidString(data.updatedBy, 2, 120)
+      && isValidString(data.updatedAtIso, 10, 40)
+      && data.updatedAt == request.time;
+    }
+
+    function isValidReleaseTicket(data) {
+      return data.keys().hasAll([
+        'ownerUid', 'releaseVersion', 'title', 'targetEnv', 'status',
+        'ardIds', 'impactedProviders', 'firebaseRulesChanged', 'envVarsChanged',
+        'summary', 'rollbackPlan', 'createdBy', 'createdAtIso', 'updatedAtIso', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerUid', 'releaseVersion', 'title', 'targetEnv', 'status',
+        'ardIds', 'impactedProviders', 'firebaseRulesChanged', 'envVarsChanged',
+        'githubIssueUrl', 'summary', 'rollbackPlan', 'createdBy', 'createdAtIso',
+        'updatedAtIso', 'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && isValidString(data.releaseVersion, 2, 30)
+      && isValidString(data.title, 4, 160)
+      && data.targetEnv in ['qa', 'production']
+      && data.status in ['en_qa', 'aprobado_prod', 'desplegado_prod', 'rollback']
+      && data.ardIds is list && data.ardIds.size() <= 20
+      && data.impactedProviders is list && data.impactedProviders.size() <= 12
+      && data.firebaseRulesChanged is bool
+      && data.envVarsChanged is bool
+      && isOptionalString(data, 'githubIssueUrl', 240)
+      && isValidString(data.summary, 0, 600)
+      && isValidString(data.rollbackPlan, 0, 300)
+      && isValidString(data.createdBy, 2, 120)
+      && isValidString(data.createdAtIso, 10, 40)
+      && isValidString(data.updatedAtIso, 10, 40)
       && data.updatedAt == request.time;
     }
 
@@ -478,7 +638,7 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Strict PII Isolation: only verified HR/Admin can access employee roster (DNI, phone, birth date, email)
+    // Strict PII Isolation: only verified HR/Admin can access employee roster; plaintext PII is strictly forbidden by schema
     match /employeeDirectory/{employeeId} {
       allow get: if isAdmin() && isValidId(employeeId);
       allow list: if isAdmin() || (isVerified() && resource.data.ownerUid == request.auth.uid && isAdmin());
@@ -489,8 +649,9 @@ service cloud.firestore {
         && incoming().ownerUid == existing().ownerUid
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'fullName', 'phone', 'birthDate', 'roleTitle', 'project',
-          'clientName', 'defaultSite', 'contractType', 'startDate',
+          'fullName', 'dni', 'email', 'phone', 'birthDate',
+          'roleTitle', 'project', 'clientName', 'defaultSite',
+          'contractType', 'startDate', 'chapter', 'chapterLead', 'squad', 'standardDailyHours',
           'dniEnc', 'emailEnc', 'phoneEnc', 'birthDateEnc',
           'dniMasked', 'emailMasked', 'phoneMasked', 'birthDateMasked',
           'dniHash', 'emailHash', 'phoneHash', 'piiEncrypted', 'tenantId',
@@ -514,7 +675,8 @@ service cloud.firestore {
           'monthlyFeeUsd', 'status', 'billingStatus', 'trialStartedAtIso',
           'trialEndsAtIso', 'nextBillingDateIso', 'managerName',
           'managerEmailMasked', 'managerPhoneMasked', 'managerEmailEnc',
-          'managerPhoneEnc', 'hrEmail', 'staffAccounts', 'updatedAt'
+          'managerPhoneEnc', 'hrEmail', 'hrEmailMasked', 'hrEmailEnc', 'hrEmailHash',
+          'staffAccounts', 'hrOnboarded', 'contract', 'updatedAt'
         ]);
       allow delete: if false;
     }
@@ -530,7 +692,8 @@ service cloud.firestore {
         && incoming().tenantId == existing().tenantId
         && incoming().createdAtIso == existing().createdAtIso
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'verifiedBy', 'verifiedAtIso', 'notes', 'updatedAt'
+          'status', 'reviewedBy', 'reviewedAtIso', 'reviewOutcome', 'reviewNote', 'reviewAuthMethod',
+          'verifiedBy', 'verifiedAtIso', 'finalAuthMethod', 'notes', 'updatedAt'
         ]);
       allow delete: if false;
     }
@@ -541,8 +704,7 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isAdmin() && isValidHashId(hashId) && isValidAccessIndex(incoming())
         && incoming().ownerUid == request.auth.uid;
-      allow update: if isAdmin() && isValidHashId(hashId) && isValidAccessIndex(incoming())
-        && incoming().ownerUid == existing().ownerUid;
+      allow update: if isAdmin() && isValidHashId(hashId) && isValidAccessIndex(incoming());
       allow delete: if isAdmin() && isValidHashId(hashId);
     }
 
@@ -552,8 +714,91 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isAdmin() && isValidSlugId(slugId) && isValidTenantDirectory(incoming())
         && incoming().ownerUid == request.auth.uid;
-      allow update: if isAdmin() && isValidSlugId(slugId) && isValidTenantDirectory(incoming())
-        && incoming().ownerUid == existing().ownerUid;
+      allow update: if isAdmin() && isValidSlugId(slugId) && isValidTenantDirectory(incoming());
+      allow delete: if false;
+    }
+
+    // Master SaaS platform configuration & editable commercial plans (admin-only)
+    match /platformConfig/{docId} {
+      allow get: if isAdmin() && isValidId(docId);
+      allow list: if false;
+      allow create: if isAdmin() && isValidId(docId) && isValidPlatformConfig(incoming())
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isAdmin() && isValidId(docId) && isValidPlatformConfig(incoming());
+      allow delete: if false;
+    }
+
+    // Strictly immutable master Backoffice audit trail (consultoras, plans, payments, config)
+    match /platformAuditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) && isValidPlatformAuditLog(incoming())
+        && incoming().ownerUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // Internal Kaypi support operators — managed exclusively by Master Admin
+    match /platformStaff/{staffId} {
+      allow get: if isAdmin() && isValidId(staffId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(staffId) && isValidPlatformSupport(incoming())
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isAdmin() && isValidId(staffId) && isValidPlatformSupport(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAtIso == existing().createdAtIso
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'roleLabel', 'status', 'phoneMasked', 'phoneEnc', 'phoneHash', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Multi-ISO compliance controls (ISO 27001, 27701, 9001, 25010) — strictly Master Admin
+    match /isoControls/{controlId} {
+      allow get: if isAdmin() && isValidId(controlId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(controlId) && isValidIsoControl(incoming())
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isAdmin() && isValidId(controlId) && isValidIsoControl(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().standard == existing().standard
+        && incoming().code == existing().code
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'evidenceNote', 'ardIds', 'updatedBy', 'updatedAtIso', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Traceable QA -> Production release tickets — strictly Master Admin, immutable delete
+    match /releaseTickets/{ticketId} {
+      allow get: if isAdmin() && isValidId(ticketId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(ticketId) && isValidReleaseTicket(incoming())
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isAdmin() && isValidId(ticketId) && isValidReleaseTicket(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAtIso == existing().createdAtIso
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'targetEnv', 'status', 'ardIds', 'impactedProviders',
+          'firebaseRulesChanged', 'envVarsChanged', 'githubIssueUrl',
+          'summary', 'rollbackPlan', 'updatedAtIso', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Living ARD catalog (ARD-001..ARD-NNN) — managed by Director de Plataforma, logical archive only
+    match /ardItems/{ardId} {
+      allow get: if isAdmin() && isValidId(ardId);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(ardId) && isValidArdItem(incoming())
+        && incoming().ownerUid == request.auth.uid;
+      allow update: if isAdmin() && isValidId(ardId) && isValidArdItem(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().code == existing().code
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'audience', 'togafPhase', 'isoStandards', 'providers',
+          'title', 'scenario', 'solution', 'hrBenefit', 'technicalBacking',
+          'updatedBy', 'updatedAtIso', 'updatedAt'
+        ]);
       allow delete: if false;
     }
   }

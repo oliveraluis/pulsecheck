@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Activity,
   ArrowLeft,
+  ArrowRight,
   BellRing,
+  Building2,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   Fingerprint,
@@ -31,7 +34,7 @@ import {
   type OwnerAuthStatus,
   type TrustedDeviceRecord,
 } from '../lib/deviceAuth';
-import { resolveCrossDeviceUser } from '../lib/firestoreService';
+import { extractMembershipsFromEntry, resolveCrossDeviceUser } from '../lib/firestoreService';
 import { lookupIdentifierHash } from '../lib/piiCrypto';
 import { tenantSubdomainUrl } from '../lib/tenantSeed';
 import {
@@ -41,12 +44,15 @@ import {
   MASTER_ADMIN_EMAIL,
   PLATFORM_OWNER_EMAIL,
   type AccessIndexEntry,
+  type AccessMembership,
   type ConsultoraTenant,
   type EmployeeRecord,
   type OtpChannel,
   type OtpSession,
+  type PlatformSupportAccount,
   type TenantStaffAccount,
 } from '../types';
+import { KaypiLogoMark } from './KaypiLogoMark';
 import { OfflineIndicator } from './OfflineIndicator';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -59,6 +65,7 @@ interface AccessScreenProps {
   onResolvedRemoteUser?: (entry: AccessIndexEntry) => ConsultoraTenant;
   initialIdentifier?: string;
   directory: EmployeeRecord[];
+  supportStaff?: PlatformSupportAccount[];
   signingInGoogle: boolean;
   googleError: string;
   onGoogleSignIn: () => void;
@@ -66,10 +73,10 @@ interface AccessScreenProps {
   onBackHome?: () => void;
 }
 
-type AccessStep = 'identify' | 'channel' | 'otp' | 'owner_key' | 'owner_otp';
+type AccessStep = 'identify' | 'channel' | 'otp' | 'workspace_select' | 'owner_key' | 'owner_otp';
 
 interface PendingIdentity {
-  role: 'master' | 'hr' | 'leader1' | 'leader2' | 'staff_hr' | 'staff_leader' | 'employee';
+  role: 'platform_support' | 'master' | 'hr' | 'leader1' | 'leader2' | 'staff_hr' | 'staff_leader' | 'employee';
   email: string;
   emailEnc?: string;
   emailMasked?: string;
@@ -79,7 +86,25 @@ interface PendingIdentity {
   resolvedTenantId?: string;
   employee?: EmployeeRecord;
   staff?: TenantStaffAccount;
+  supportAccount?: PlatformSupportAccount;
   remoteEntry?: AccessIndexEntry;
+  memberships?: AccessMembership[];
+  lockedToSingleTenant?: boolean;
+}
+
+function membershipRoleLabel(role: AccessMembership['role']): string {
+  switch (role) {
+    case 'platform_support':
+      return 'Soporte Kaypi';
+    case 'master':
+      return 'Admin Maestro';
+    case 'rrhh':
+      return 'Recursos Humanos';
+    case 'lider_pm':
+      return 'Líder / PM';
+    default:
+      return 'Colaborador';
+  }
 }
 
 function maskEmail(email: string): string {
@@ -104,6 +129,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
   onResolvedRemoteUser,
   initialIdentifier,
   directory,
+  supportStaff = [],
   signingInGoogle,
   googleError,
   onGoogleSignIn,
@@ -142,6 +168,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     createdAtIso: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<'primary' | 'backup' | null>(null);
+  const [showDevQuick, setShowDevQuick] = useState(false);
 
   const isDevQuickAllowed = APP_CONFIG.isDevelopment && APP_CONFIG.enableMocks;
 
@@ -164,6 +191,25 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
   const buildSessionForPending = (target: PendingIdentity): OtpSession => {
     const effectiveTenantId = target.resolvedTenantId || activeTenant.id;
     const effectiveTenant = tenants.find((t) => t.id === effectiveTenantId) || activeTenant;
+
+    if (target.role === 'platform_support') {
+      const sup = target.supportAccount;
+      return {
+        kind: 'platform_support',
+        tenantId: effectiveTenantId,
+        email: target.email || sup?.email || sup?.emailMasked || '',
+        emailEnc: target.emailEnc || sup?.emailEnc,
+        displayName: `${sup?.fullName || target.displayName} (Soporte Kaypi)`,
+        anonymizedId:
+          target.remoteEntry?.anonymizedId || `SUP-${(sup?.id || '0001').slice(-4).toUpperCase()}`,
+        isPlatformOwner: false,
+        isPlatformSupport: true,
+        isMasterAdmin: false,
+        isAdmin: false,
+        isLeader: false,
+        needsOnboarding: false,
+      };
+    }
 
     if (target.role === 'master') {
       return {
@@ -273,7 +319,96 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       isAdmin: false,
       isLeader: false,
       needsOnboarding: emp ? !emp.onboarded : !remote?.onboarded,
+      memberships: target.memberships,
     };
+  };
+
+  const buildSessionForMembership = (
+    m: AccessMembership,
+    allMemberships: AccessMembership[]
+  ): OtpSession => {
+    if (m.role === 'platform_support') {
+      return {
+        kind: 'platform_support',
+        tenantId: activeTenant.id,
+        email: m.emailMasked || '',
+        emailEnc: m.emailEnc,
+        displayName: m.displayName.includes('Soporte')
+          ? m.displayName
+          : `${m.displayName} (Soporte Kaypi)`,
+        anonymizedId: m.anonymizedId || 'SUP-REMOTE',
+        isPlatformOwner: false,
+        isPlatformSupport: true,
+        isMasterAdmin: false,
+        isAdmin: false,
+        isLeader: false,
+        needsOnboarding: false,
+        memberships: allMemberships,
+      };
+    }
+    const isMaster = m.role === 'master';
+    const isHr = m.role === 'rrhh';
+    const isLeader = m.role === 'lider_pm';
+    return {
+      kind: isMaster
+        ? 'master_otp'
+        : isHr
+          ? 'hr_otp'
+          : isLeader
+            ? 'leader_otp'
+            : 'employee_otp',
+      tenantId: m.tenantId,
+      email: m.emailMasked || '',
+      emailEnc: m.emailEnc,
+      displayName:
+        isMaster && !m.displayName.includes('Admin')
+          ? `${m.displayName} (Admin Maestro)`
+          : isHr && !m.displayName.includes('RR.HH.')
+            ? `${m.displayName} (RR.HH.)`
+            : isLeader && !m.displayName.includes('Líder')
+              ? `${m.displayName} (Líder / PM)`
+              : m.displayName,
+      employeeId:
+        m.role === 'employee'
+          ? m.employeeId || `emp_${m.anonymizedId || 'remote'}`
+          : undefined,
+      anonymizedId: m.anonymizedId || 'EMP-REMOTE',
+      isPlatformOwner: false,
+      isMasterAdmin: isMaster,
+      isAdmin: isMaster || isHr,
+      isLeader: isMaster || isHr || isLeader,
+      needsOnboarding: m.role === 'employee' ? !m.onboarded : false,
+      memberships: allMemberships,
+    };
+  };
+
+  const completeVerifiedLogin = (target: PendingIdentity) => {
+    const activeMemberships = (target.memberships || []).filter((m) => m.status !== 'inactivo');
+    if (activeMemberships.length > 1 && !target.lockedToSingleTenant) {
+      setStep('workspace_select');
+      return;
+    }
+    const baseSession = buildSessionForPending(target);
+    onOtpAuthenticated({
+      ...baseSession,
+      memberships: activeMemberships.length > 1 ? activeMemberships : baseSession.memberships,
+    });
+  };
+
+  const handleSelectVerifiedMembership = (membership: AccessMembership) => {
+    const allMemberships = (pendingUser?.memberships || [membership]).filter(
+      (m) => m.status !== 'inactivo'
+    );
+    const entry: AccessIndexEntry = {
+      ...membership,
+      memberships: allMemberships,
+    };
+    const hydrated = onResolvedRemoteUser ? onResolvedRemoteUser(entry) : activeTenant;
+    const session = buildSessionForMembership(
+      { ...membership, tenantId: hydrated.id || membership.tenantId },
+      allMemberships
+    );
+    onOtpAuthenticated(session);
   };
 
   const dispatchServerOtpForUser = async (target: PendingIdentity, chosenChannel: OtpChannel) => {
@@ -316,6 +451,31 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     }
 
     let resolved: PendingIdentity | null = null;
+
+    // 1b. Internal Kaypi Support Staff (plaintext local match)
+    if (supportStaff.length > 0) {
+      const supMatch = supportStaff.find(
+        (s) => !s.email.includes('•') && s.email.trim().toLowerCase() === raw
+      );
+      if (supMatch) {
+        if (supMatch.status === 'suspendido') {
+          setError('Tu acceso de Soporte Kaypi está suspendido. Contacta al Admin Maestro.');
+          return;
+        }
+        resolved = {
+          role: 'platform_support',
+          email: supMatch.email.trim().toLowerCase(),
+          emailEnc: supMatch.emailEnc,
+          emailMasked: supMatch.emailMasked || supMatch.email,
+          userKey: supMatch.email.trim().toLowerCase(),
+          displayName: supMatch.fullName,
+          phone: supMatch.phone && !supMatch.phone.includes('•') ? supMatch.phone : undefined,
+          resolvedTenantId: activeTenant.id,
+          supportAccount: supMatch,
+          lockedToSingleTenant: true,
+        };
+      }
+    }
 
     // 2. Tenant Admin Maestro (Gerente de Servicio)
     if (
@@ -385,48 +545,125 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       };
     }
 
-    // 5. Collaborator local directory lookup (blind index + fallback)
+    // 5. Blind-index lookup against local encrypted staff, HR, and collaborator directory
     if (!resolved) {
       setBusy(true);
       const cleanPhone = raw.replace(/\s+/g, '');
       const idHash = await lookupIdentifierHash(raw);
-      const found = directory.find(
-        (emp) =>
-          (idHash &&
-            (emp.emailHash === idHash || emp.dniHash === idHash || emp.phoneHash === idHash)) ||
-          emp.email.toLowerCase() === raw ||
-          emp.dni.toLowerCase() === raw ||
-          emp.phone.replace(/\s+/g, '') === cleanPhone
-      );
 
-      if (found) {
+      // 5.0 Check encrypted Platform Support Staff by blind-index hash
+      if (idHash && supportStaff.length > 0) {
+        const hashedSupport = supportStaff.find(
+          (s) => s.emailHash === idHash || s.phoneHash === idHash
+        );
+        if (hashedSupport) {
+          setBusy(false);
+          if (hashedSupport.status === 'suspendido') {
+            setError('Tu acceso de Soporte Kaypi está suspendido. Contacta al Admin Maestro.');
+            return;
+          }
+          resolved = {
+            role: 'platform_support',
+            email: raw.includes('@') ? raw : hashedSupport.emailMasked || hashedSupport.email,
+            emailEnc: hashedSupport.emailEnc,
+            emailMasked: hashedSupport.emailMasked || hashedSupport.email,
+            userKey: raw.includes('@') ? raw : hashedSupport.id.toLowerCase(),
+            displayName: hashedSupport.fullName,
+            phone: hashedSupport.phone && !hashedSupport.phone.includes('•') ? hashedSupport.phone : undefined,
+            resolvedTenantId: activeTenant.id,
+            supportAccount: hashedSupport,
+            lockedToSingleTenant: true,
+          };
+        }
+      }
+
+      // 5a. Check activeTenant encrypted staffAccounts by blind-index hash
+      if (!resolved && idHash && activeTenant.staffAccounts && activeTenant.staffAccounts.length > 0) {
+        const hashedStaff = activeTenant.staffAccounts.find(
+          (s) => s.emailHash === idHash || s.phoneHash === idHash
+        );
+        if (hashedStaff) {
+          setBusy(false);
+          if (hashedStaff.status === 'inactivo') {
+            setError('Tu cuenta de gestión está suspendida. Contacta al Admin Maestro de tu consultora.');
+            return;
+          }
+          resolved = {
+            role: hashedStaff.role === 'rrhh' ? 'staff_hr' : 'staff_leader',
+            email: raw.includes('@') ? raw : hashedStaff.emailMasked || hashedStaff.email,
+            emailEnc: hashedStaff.emailEnc,
+            emailMasked: hashedStaff.emailMasked || hashedStaff.email,
+            userKey: raw.includes('@') ? raw : hashedStaff.id.toLowerCase(),
+            displayName: hashedStaff.fullName,
+            phone: hashedStaff.phone && !hashedStaff.phone.includes('•') ? hashedStaff.phone : undefined,
+            resolvedTenantId: activeTenant.id,
+            staff: hashedStaff,
+          };
+        }
+      }
+
+      // 5b. Check activeTenant encrypted hrEmail by blind-index hash
+      if (!resolved && idHash && activeTenant.hrEmailHash && activeTenant.hrEmailHash === idHash) {
+        setBusy(false);
+        resolved = {
+          role: 'hr',
+          email: raw.includes('@') ? raw : activeTenant.hrEmailMasked || activeTenant.hrEmail,
+          emailEnc: activeTenant.hrEmailEnc,
+          emailMasked: activeTenant.hrEmailMasked || activeTenant.hrEmail,
+          userKey: raw.includes('@') ? raw : `hr_${activeTenant.id}`,
+          displayName: 'Recursos Humanos',
+          resolvedTenantId: activeTenant.id,
+        };
+      }
+
+      // 5c. Check collaborator local directory (blind index + legacy fallback)
+      const found = !resolved
+        ? directory.find(
+            (emp) =>
+              (idHash &&
+                (emp.emailHash === idHash || emp.dniHash === idHash || emp.phoneHash === idHash)) ||
+              (!emp.email.includes('•') && emp.email.toLowerCase() === raw) ||
+              (!emp.dni.includes('•') && emp.dni.toLowerCase() === raw) ||
+              (!emp.phone.includes('•') && emp.phone.replace(/\s+/g, '') === cleanPhone)
+          )
+        : undefined;
+
+      if (!resolved && found) {
         setBusy(false);
         if (found.status === 'inactivo') {
           setError('Tu cuenta se encuentra inactiva. Contacta a Recursos Humanos.');
           return;
         }
+        const safeEmail = raw.includes('@') ? raw : found.emailMasked || found.email;
         resolved = {
           role: 'employee',
-          email: found.email.toLowerCase(),
+          email: safeEmail,
           emailEnc: found.emailEnc,
-          emailMasked: found.emailMasked,
-          userKey: found.email.toLowerCase(),
+          emailMasked: found.emailMasked || found.email,
+          userKey: raw.includes('@') ? raw : found.anonymizedId.toLowerCase(),
           displayName: found.fullName,
-          phone: found.phone,
+          phone: found.phone && !found.phone.includes('•') ? found.phone : undefined,
           resolvedTenantId: activeTenant.id,
           employee: found,
         };
-      } else {
-        // 6. Cross-tenant local staff lookup (in case user entered on another consultora's portal)
+      } else if (!resolved) {
+        // 6. Cross-tenant local staff lookup (plaintext OR blind-index hash)
         const otherTenantStaff = tenants
           .filter((t) => t.id !== activeTenant.id)
           .map((t) => {
-            if (t.managerEmail && t.managerEmail.toLowerCase() === raw) {
+            if (t.managerEmail && !t.managerEmail.includes('•') && t.managerEmail.toLowerCase() === raw) {
               return { tenant: t, kind: 'master' as const };
             }
-            const staff = (t.staffAccounts || []).find((s) => s.email.trim().toLowerCase() === raw);
+            const staff = (t.staffAccounts || []).find(
+              (s) =>
+                (idHash && (s.emailHash === idHash || s.phoneHash === idHash)) ||
+                (!s.email.includes('•') && s.email.trim().toLowerCase() === raw)
+            );
             if (staff) return { tenant: t, kind: 'staff' as const, staff };
-            if (t.hrEmail && t.hrEmail.toLowerCase() === raw) {
+            if (
+              (idHash && t.hrEmailHash && t.hrEmailHash === idHash) ||
+              (t.hrEmail && !t.hrEmail.includes('•') && t.hrEmail.toLowerCase() === raw)
+            ) {
               return { tenant: t, kind: 'hr' as const };
             }
             return null;
@@ -452,19 +689,28 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
             }
             resolved = {
               role: otherTenantStaff.staff.role === 'rrhh' ? 'staff_hr' : 'staff_leader',
-              email: otherTenantStaff.staff.email.toLowerCase(),
-              userKey: otherTenantStaff.staff.email.toLowerCase(),
+              email: raw.includes('@') ? raw : otherTenantStaff.staff.emailMasked || otherTenantStaff.staff.email,
+              emailEnc: otherTenantStaff.staff.emailEnc,
+              emailMasked: otherTenantStaff.staff.emailMasked || otherTenantStaff.staff.email,
+              userKey: raw.includes('@') ? raw : otherTenantStaff.staff.id.toLowerCase(),
               displayName: otherTenantStaff.staff.fullName,
-              phone: otherTenantStaff.staff.phone,
+              phone:
+                otherTenantStaff.staff.phone && !otherTenantStaff.staff.phone.includes('•')
+                  ? otherTenantStaff.staff.phone
+                  : undefined,
               resolvedTenantId: otherTenantStaff.tenant.id,
               staff: otherTenantStaff.staff,
             };
           } else {
-            const hrEmail = otherTenantStaff.tenant.hrEmail.toLowerCase();
+            const hrEmail = raw.includes('@')
+              ? raw
+              : otherTenantStaff.tenant.hrEmailMasked || otherTenantStaff.tenant.hrEmail;
             resolved = {
               role: 'hr',
               email: hrEmail,
-              userKey: hrEmail,
+              emailEnc: otherTenantStaff.tenant.hrEmailEnc,
+              emailMasked: otherTenantStaff.tenant.hrEmailMasked || otherTenantStaff.tenant.hrEmail,
+              userKey: raw.includes('@') ? raw : `hr_${otherTenantStaff.tenant.id}`,
               displayName: 'Recursos Humanos',
               resolvedTenantId: otherTenantStaff.tenant.id,
             };
@@ -487,31 +733,65 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
           }
 
           const entry = remoteRes.entry;
-          if (entry.status === 'inactivo') {
+          const allMemberships = extractMembershipsFromEntry(entry);
+          const activeMemberships = allMemberships.filter((m) => m.status !== 'inactivo');
+
+          if (activeMemberships.length === 0) {
             setError('Tu cuenta se encuentra inactiva. Contacta a Recursos Humanos o al Admin Maestro.');
             return;
           }
 
-          const hydratedTenant = onResolvedRemoteUser ? onResolvedRemoteUser(entry) : activeTenant;
+          // Check if user explicitly arrived on a specific tenant URL (?tenant= or subdomain)
+          const hasExplicitTenantParam =
+            typeof window !== 'undefined' &&
+            (new URLSearchParams(window.location.search).has('tenant') ||
+              (window.location.hostname.endsWith(`.${APP_CONFIG.saasBaseDomain}`) &&
+                !window.location.hostname.startsWith('www.')));
+
+          const matchedForCurrentTenant = hasExplicitTenantParam
+            ? activeMemberships.find(
+                (m) => m.tenantId === activeTenant.id || m.tenantSlug === activeTenant.slug
+              )
+            : undefined;
+
+          const primaryMembership = matchedForCurrentTenant || activeMemberships[0];
+          const multiChoicePending = activeMemberships.length > 1 && !matchedForCurrentTenant;
+
+          // Only hydrate tenant eagerly when single membership or explicitly locked to current subdomain
+          const hydratedTenant =
+            !multiChoicePending && onResolvedRemoteUser
+              ? onResolvedRemoteUser({ ...primaryMembership, memberships: activeMemberships })
+              : activeTenant;
+
           const typedEmail = raw.includes('@') ? raw : '';
           const mappedRole: PendingIdentity['role'] =
-            entry.role === 'master'
-              ? 'master'
-              : entry.role === 'rrhh'
-                ? 'staff_hr'
-                : entry.role === 'lider_pm'
-                  ? 'staff_leader'
-                  : 'employee';
+            primaryMembership.role === 'platform_support'
+              ? 'platform_support'
+              : primaryMembership.role === 'master'
+                ? 'master'
+                : primaryMembership.role === 'rrhh'
+                  ? 'staff_hr'
+                  : primaryMembership.role === 'lider_pm'
+                    ? 'staff_leader'
+                    : 'employee';
 
           resolved = {
             role: mappedRole,
-            email: typedEmail || entry.emailMasked || '',
-            emailEnc: entry.emailEnc,
-            emailMasked: entry.emailMasked,
-            userKey: typedEmail || entry.anonymizedId.toLowerCase(),
-            displayName: entry.displayName,
-            resolvedTenantId: hydratedTenant.id || entry.tenantId,
-            remoteEntry: entry,
+            email: typedEmail || primaryMembership.emailMasked || '',
+            emailEnc: primaryMembership.emailEnc,
+            emailMasked: primaryMembership.emailMasked,
+            userKey: typedEmail || primaryMembership.anonymizedId.toLowerCase(),
+            displayName: primaryMembership.displayName,
+            resolvedTenantId:
+              mappedRole === 'platform_support'
+                ? activeTenant.id
+                : multiChoicePending
+                  ? primaryMembership.tenantId
+                  : hydratedTenant.id || primaryMembership.tenantId,
+            remoteEntry: { ...primaryMembership, memberships: activeMemberships },
+            memberships: activeMemberships,
+            lockedToSingleTenant:
+              mappedRole === 'platform_support' ? true : Boolean(matchedForCurrentTenant),
           };
         }
       }
@@ -545,7 +825,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       setError(result.message || 'No se pudo validar con Face ID / Huella. Usa código OTP.');
       return;
     }
-    onOtpAuthenticated(buildSessionForPending(pendingUser));
+    completeVerifiedLogin(pendingUser);
   };
 
   const handleVerifyLoginOtp = async (candidate: string) => {
@@ -564,7 +844,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       return;
     }
     setPreviewOtpCode('');
-    onOtpAuthenticated(buildSessionForPending(pendingUser));
+    completeVerifiedLogin(pendingUser);
   };
 
   // --- Platform Owner 2FA Handlers (Primary + Break-Glass Backup) ---
@@ -587,7 +867,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
   const handleBootstrapOwnerKey = async () => {
     const targetEmail = ownerEmailInput.trim().toLowerCase();
     if (!targetEmail || !targetEmail.includes('@')) {
-      setError('Ingresa el correo propietario configurado en PLATFORM_OWNER_EMAIL antes de generar las llaves.');
+      setError('Ingresa el correo del Director de Plataforma configurado en PLATFORM_OWNER_EMAIL antes de generar las llaves.');
       return;
     }
     setBusy(true);
@@ -639,7 +919,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     const emailLabel = ownerEmailInput.trim().toLowerCase() || PLATFORM_OWNER_EMAIL;
     if (kind === 'primary') {
       const content = [
-        '# PulseCheck — Llave Privada Principal (CONFIDENCIAL · USO DIARIO)',
+        '# Kaypi — Llave Privada Principal (CONFIDENCIAL · USO DIARIO)',
         `# Generada: ${bootstrappedKey.createdAtIso}`,
         `# Correo principal: ${emailLabel}`,
         '#',
@@ -654,12 +934,12 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         `PLATFORM_OWNER_KEY_HASH=${bootstrappedKey.keyHash}`,
         '',
       ].join('\n');
-      triggerTextDownload(content, 'pulsecheck-owner-primary.key');
+      triggerTextDownload(content, 'kaypi-owner-primary.key');
       return;
     }
 
     const backupContent = [
-      '# PulseCheck — Llave de Emergencia / Backup (CONFIDENCIAL · SOLO OFFLINE)',
+      '# Kaypi — Llave de Emergencia / Backup (CONFIDENCIAL · SOLO OFFLINE)',
       `# Generada: ${bootstrappedKey.createdAtIso}`,
       '#',
       '# 1) Guárdala SEPARADA de tu llave principal (USB cifrada, caja fuerte o copia impresa).',
@@ -674,7 +954,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       `PLATFORM_OWNER_BACKUP_KEY_HASH=${bootstrappedKey.backupKeyHash}`,
       '',
     ].join('\n');
-    triggerTextDownload(backupContent, 'pulsecheck-owner-backup.key');
+    triggerTextDownload(backupContent, 'kaypi-owner-backup.key');
   };
 
   const handleOwnerKeySubmit = async (e: React.FormEvent) => {
@@ -683,7 +963,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
     const targetEmail = ownerEmailInput.trim().toLowerCase();
     const key = ownerPrivateKeyInput.trim();
     if (!targetEmail || !targetEmail.includes('@')) {
-      setError('Ingresa tu correo de propietario (principal o de respaldo).');
+      setError('Ingresa tu correo de Director de Plataforma (principal o de respaldo).');
       return;
     }
     if (key.length < 16) {
@@ -734,8 +1014,8 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         email: resolvedEmail,
         displayName:
           res.accountType === 'backup'
-            ? 'Dueño SaaS (Acceso Respaldo)'
-            : 'Dueño SaaS (Backoffice)',
+            ? 'Director de Plataforma (Respaldo)'
+            : 'Director de Plataforma',
         anonymizedId: 'PLATFORM-OWNER',
         isPlatformOwner: true,
         isMasterAdmin: true,
@@ -753,7 +1033,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
       kind: 'platform_owner',
       tenantId: activeTenant.id,
       email: ownerEmailInput.trim().toLowerCase() || PLATFORM_OWNER_EMAIL,
-      displayName: 'Dueño SaaS (Backoffice DEV)',
+      displayName: 'Director de Plataforma (DEV)',
       anonymizedId: 'PLATFORM-OWNER',
       isPlatformOwner: true,
       isMasterAdmin: true,
@@ -789,7 +1069,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
             <div className="min-w-0">
               <p className="text-[11px] font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
                 {step === 'owner_otp'
-                  ? '2FA Super Admin (vista previa DEV)'
+                  ? '2FA Director de Plataforma (vista previa DEV)'
                   : 'OTP de acceso (vista previa DEV)'}
               </p>
               <p className="font-mono text-lg font-semibold tracking-widest tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
@@ -815,13 +1095,11 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         </div>
       )}
 
-      <header className="w-full border-b border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B]">
-        <div className="mx-auto max-w-6xl px-4 sm:px-5 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
-            <span className="flex h-7 w-7 items-center justify-center rounded-md bg-[#0052CC] dark:bg-[#579DFF]">
-              <Activity className="h-4 w-4 text-white dark:text-[#1D2125]" />
-            </span>
-            <span className="text-base font-bold tracking-tight text-[#172B4D] dark:text-[#B6C2CF]">
+      <header className="w-full border-b border-[#E4E6EB] dark:border-[#2C333A] bg-[#FFFFFF] dark:bg-[#22272B]">
+        <div className="mx-auto max-w-5xl px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+            <KaypiLogoMark size="sm" />
+            <span className="text-base font-bold tracking-tight text-[#172B4D] dark:text-[#F1F5F9]">
               {APP_CONFIG.appName}
             </span>
             <span className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] hidden sm:inline">
@@ -833,7 +1111,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
               <button
                 type="button"
                 onClick={onBackHome}
-                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#F1F5F9] hover:bg-[#F7F8FA] dark:hover:bg-[#2C333A] transition whitespace-nowrap shrink-0"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 Inicio
@@ -843,7 +1121,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
             <button
               type="button"
               onClick={onToggleTheme}
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-md border border-[#DFE1E6] dark:border-[#38414A] text-[#5E6C84] dark:text-[#8C9BAB] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition"
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border border-[#DFE1E6] dark:border-[#38414A] text-[#5E6C84] dark:text-[#8C9BAB] hover:bg-[#F7F8FA] dark:hover:bg-[#2C333A] transition"
               aria-label="Cambiar tema claro u oscuro"
             >
               {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -852,30 +1130,42 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
         </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center p-4 sm:p-5">
-        <div className="w-full max-w-md rounded-2xl sm:rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 sm:p-8">
+      <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
+        <div className="w-full max-w-md rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] p-7 sm:p-9 shadow-[0_8px_30px_rgba(23,43,77,0.04)] dark:shadow-none">
           <div className="text-center">
-            <span className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-[#0052CC] dark:bg-[#579DFF]">
-              {step === 'owner_key' || step === 'owner_otp' ? (
+            {step === 'owner_key' || step === 'owner_otp' ? (
+              <span className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-[#0052CC] dark:bg-[#579DFF]">
                 <ShieldCheck className="h-5 w-5 text-white dark:text-[#1D2125]" />
-              ) : (
-                <Activity className="h-5 w-5 text-white dark:text-[#1D2125]" />
-              )}
-            </span>
-            <h1 className="mt-4 text-xl font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] text-balance">
+              </span>
+            ) : (
+              <KaypiLogoMark size="lg" className="mx-auto" />
+            )}
+            <h1 className="mt-4 text-xl font-semibold tracking-tight text-[#172B4D] dark:text-[#F1F5F9] text-balance">
               {step === 'owner_key' || step === 'owner_otp'
-                ? 'Acceso Maestro PulseCheck'
-                : activeTenant.name}
+                ? `Acceso Maestro ${APP_CONFIG.appName}`
+                : step === 'workspace_select'
+                  ? 'Elige tu consultora'
+                  : (pendingUser?.memberships?.length || 0) > 1 && !pendingUser?.lockedToSingleTenant && step !== 'identify'
+                    ? APP_CONFIG.appName
+                    : activeTenant.name}
             </h1>
             <p className="mt-1 font-mono text-[11px] text-[#0052CC] dark:text-[#579DFF]">
               {step === 'owner_key' || step === 'owner_otp'
-                ? '2FA Obligatorio · Llave Privada + OTP'
-                : tenantSubdomainUrl(activeTenant.slug)}
+                ? '2FA Obligatorio · Llave Privada + Código'
+                : step === 'workspace_select'
+                  ? 'Identidad verificada'
+                  : (pendingUser?.memberships?.length || 0) > 1 && !pendingUser?.lockedToSingleTenant && step !== 'identify'
+                    ? 'Verificación segura'
+                    : tenantSubdomainUrl(activeTenant.slug)}
             </p>
-            <p className="mt-1.5 text-xs text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
+            <p className="mt-2 text-xs text-[#5E6C84] dark:text-[#9FADBC] leading-relaxed">
               {step === 'owner_key' || step === 'owner_otp'
-                ? 'Consola protegida para crear consultoras y sus administradores maestros.'
-                : 'Control de asistencia con biometría local y PII cifrada. Sin autoregistro.'}
+                ? 'Consola protegida para gestionar consultoras y accesos maestros.'
+                : step === 'workspace_select'
+                  ? '¿Con qué consultora trabajarás hoy?'
+                  : (pendingUser?.memberships?.length || 0) > 1 && !pendingUser?.lockedToSingleTenant && step !== 'identify'
+                    ? 'Confirma tu identidad antes de mostrar tus espacios activos.'
+                    : 'Ingresa con tu correo corporativo o DNI.'}
             </p>
             {APP_CONFIG.enableMocks && tenants.length > 1 && step === 'identify' && (
               <div className="mt-3">
@@ -935,81 +1225,94 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
               </button>
 
               {isDevQuickAllowed && (
-                <div className="rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125] border border-[#DFE1E6] dark:border-[#38414A] px-3 py-2.5 text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] space-y-1">
-                  <p className="font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                    Accesos rápidos (solo entorno DEV):
-                  </p>
-                  <p>
-                    Super Admin 2FA:{' '}
-                    <button
-                      type="button"
-                      onClick={() => setIdentifier(PLATFORM_OWNER_EMAIL)}
-                      className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
-                    >
-                      {PLATFORM_OWNER_EMAIL}
-                    </button>
-                  </p>
-                  <p>
-                    Admin Maestro:{' '}
-                    <button
-                      type="button"
-                      onClick={() => setIdentifier(activeTenant.managerEmail)}
-                      className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
-                    >
-                      {activeTenant.managerEmail}
-                    </button>
-                  </p>
-                  {activeTenant.hrEmail && (
-                    <p>
-                      RR.HH.:{' '}
-                      <button
-                        type="button"
-                        onClick={() => setIdentifier(activeTenant.hrEmail)}
-                        className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
-                      >
-                        {activeTenant.hrEmail}
-                      </button>
-                    </p>
-                  )}
-                  <p>
-                    Líderes:{' '}
-                    <button
-                      type="button"
-                      onClick={() => setIdentifier(LEADER_DEMO_EMAIL)}
-                      className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
-                    >
-                      {LEADER_DEMO_EMAIL}
-                    </button>{' '}
-                    ·{' '}
-                    <button
-                      type="button"
-                      onClick={() => setIdentifier(LEADER2_DEMO_EMAIL)}
-                      className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
-                    >
-                      {LEADER2_DEMO_EMAIL}
-                    </button>
-                  </p>
-                  {directory.length > 0 && (
-                    <p>
-                      Colaborador:{' '}
-                      <button
-                        type="button"
-                        onClick={() => setIdentifier(directory[0].email)}
-                        className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
-                      >
-                        {directory[0].email}
-                      </button>
-                    </p>
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDevQuick((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#E2E8F0] transition"
+                  >
+                    {showDevQuick ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                    {showDevQuick ? 'Ocultar accesos de prueba' : 'Ver accesos rápidos de prueba (DEV)'}
+                  </button>
+                  {showDevQuick && (
+                    <div className="mt-2 rounded-lg bg-[#F7F8FA] dark:bg-[#1D2125] border border-[#E4E6EB] dark:border-[#38414A] px-3 py-2.5 text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] space-y-1">
+                      <p>
+                        Director de Plataforma 2FA:{' '}
+                        <button
+                          type="button"
+                          onClick={() => setIdentifier(PLATFORM_OWNER_EMAIL)}
+                          className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
+                        >
+                          {PLATFORM_OWNER_EMAIL}
+                        </button>
+                      </p>
+                      <p>
+                        Admin Maestro:{' '}
+                        <button
+                          type="button"
+                          onClick={() => setIdentifier(activeTenant.managerEmail)}
+                          className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
+                        >
+                          {activeTenant.managerEmail}
+                        </button>
+                      </p>
+                      {activeTenant.hrEmail && (
+                        <p>
+                          RR.HH.:{' '}
+                          <button
+                            type="button"
+                            onClick={() => setIdentifier(activeTenant.hrEmail)}
+                            className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
+                          >
+                            {activeTenant.hrEmail}
+                          </button>
+                        </p>
+                      )}
+                      <p>
+                        Líderes:{' '}
+                        <button
+                          type="button"
+                          onClick={() => setIdentifier(LEADER_DEMO_EMAIL)}
+                          className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
+                        >
+                          {LEADER_DEMO_EMAIL}
+                        </button>{' '}
+                        ·{' '}
+                        <button
+                          type="button"
+                          onClick={() => setIdentifier(LEADER2_DEMO_EMAIL)}
+                          className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
+                        >
+                          {LEADER2_DEMO_EMAIL}
+                        </button>
+                      </p>
+                      {directory.length > 0 && (
+                        <p>
+                          Colaborador:{' '}
+                          <button
+                            type="button"
+                            onClick={() => setIdentifier(directory[0].email)}
+                            className="font-mono font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
+                          >
+                            {directory[0].email}
+                          </button>
+                        </p>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
 
               <div className="relative flex items-center py-1">
-                <div className="flex-grow border-t border-[#DFE1E6] dark:border-[#38414A]" />
+                <div className="flex-grow border-t border-[#E4E6EB] dark:border-[#38414A]" />
                 <span className="mx-3 text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
-                  o sincroniza con tu cuenta Google
+                  o continúa con Google
                 </span>
-                <div className="flex-grow border-t border-[#DFE1E6] dark:border-[#38414A]" />
+                <div className="flex-grow border-t border-[#E4E6EB] dark:border-[#38414A]" />
               </div>
 
               {googleError && (
@@ -1022,14 +1325,14 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                 type="button"
                 disabled={signingInGoogle}
                 onClick={onGoogleSignIn}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#1D2125] px-4 py-2.5 text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition min-h-[46px] disabled:opacity-50"
+                className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#1D2125] px-4 py-2.5 text-sm font-medium text-[#172B4D] dark:text-[#E2E8F0] hover:bg-[#F7F8FA] dark:hover:bg-[#2C333A] transition min-h-[46px] disabled:opacity-50"
               >
                 {signingInGoogle ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <Shield className="h-4 w-4 text-[#0052CC] dark:text-[#579DFF]" />
                 )}
-                Ingresar con Google (Firestore)
+                Continuar con Google
               </button>
 
               <div className="pt-2 text-center">
@@ -1039,7 +1342,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#0052CC] dark:hover:text-[#579DFF] transition-colors"
                 >
                   <Lock className="h-3.5 w-3.5" />
-                  Acceso Backoffice SaaS (Propietario / Respaldo 2FA)
+                  Acceso Backoffice (Director de Plataforma 2FA)
                 </button>
               </div>
             </form>
@@ -1227,7 +1530,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                 <form onSubmit={handleOwnerKeySubmit} className="space-y-4">
                   <div>
                     <p className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                      Factor 1 de 2: Credencial Propietario SaaS
+                      Factor 1 de 2: Credencial Director de Plataforma
                     </p>
                     <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
                       Ingresa tu correo maestro (principal o de respaldo) y su llave privada. Si usas la cuenta de respaldo, se revocarán automáticamente todas las sesiones previas.
@@ -1239,7 +1542,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                       htmlFor="owner-email-input"
                       className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
                     >
-                      Correo propietario (principal o respaldo)
+                      Correo Director de Plataforma (principal o respaldo)
                     </label>
                     <input
                       id="owner-email-input"
@@ -1251,7 +1554,7 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
                         setOwnerEmailInput(e.target.value);
                         setError('');
                       }}
-                      placeholder="owner@pulsecheck.pe"
+                      placeholder="owner@kaypi.pe"
                       className="mt-1.5 w-full rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#B6C2CF] focus:bg-[#FFFFFF] dark:focus:bg-[#22272B] min-h-[46px]"
                     />
                   </div>
@@ -1545,8 +1848,47 @@ export const AccessScreen: React.FC<AccessScreenProps> = ({
             </form>
           )}
 
+          {/* STEP 4: MULTI-CONSULTORA WORKSPACE PICKER (Shown ONLY AFTER identity verification) */}
+          {step === 'workspace_select' && pendingUser?.memberships && (
+            <div className="mt-6 space-y-3">
+              {pendingUser.memberships
+                .filter((m) => m.status !== 'inactivo')
+                .map((m) => (
+                  <button
+                    key={`${m.tenantId}_${m.anonymizedId}`}
+                    type="button"
+                    onClick={() => handleSelectVerifiedMembership(m)}
+                    className="w-full flex items-center justify-between gap-3 rounded-xl border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] hover:border-[#0052CC] dark:hover:border-[#579DFF] hover:bg-[#FFFFFF] dark:hover:bg-[#2C333A] px-4 py-3.5 text-left transition"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#0052CC]/10 dark:bg-[#579DFF]/15 text-[#0052CC] dark:text-[#579DFF]">
+                        <Building2 className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-[#172B4D] dark:text-[#F1F5F9] truncate">
+                          {m.tenantName}
+                        </p>
+                        <p className="text-xs text-[#5E6C84] dark:text-[#9FADBC] truncate">
+                          {membershipRoleLabel(m.role)} · {m.emailMasked}
+                        </p>
+                      </div>
+                    </div>
+                    <ArrowRight className="h-4 w-4 text-[#5E6C84] dark:text-[#8C9BAB] shrink-0" />
+                  </button>
+                ))}
+
+              <button
+                type="button"
+                onClick={resetToStart}
+                className="w-full pt-2 text-center text-xs text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#F1F5F9] transition"
+              >
+                Usar otra cuenta
+              </button>
+            </div>
+          )}
+
           <p className="mt-6 text-center text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
-            Cumplimiento Ley N° 29733 · Biometría local · Sin rastreo GPS continuo
+            {APP_CONFIG.appName} — Tu equipo, siempre presente · Ley N° 29733
           </p>
         </div>
       </main>

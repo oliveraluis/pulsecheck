@@ -4,6 +4,7 @@ import type {
   CostSimulatorConfig,
   InfraPreset,
   PaymentMethod,
+  PlanOverride,
   SaasPlan,
   TenantPayment,
 } from '../types';
@@ -185,13 +186,97 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   otro: 'Otro',
 };
 
-export function calculatePlanMonthlyBaseUsd(plan: SaasPlan, consultants?: number): number {
-  const spec = SAAS_PLANS[plan];
+export function resolveEffectivePlans(
+  overrides?: Partial<Record<SaasPlan, PlanOverride>>
+): Record<SaasPlan, SaasPlanSpec> {
+  const result = {} as Record<SaasPlan, SaasPlanSpec>;
+  for (const id of SAAS_PLAN_ORDER) {
+    const base = SAAS_PLANS[id];
+    const ov = overrides?.[id];
+    if (!ov) {
+      result[id] = base;
+      continue;
+    }
+    const maxConsultants =
+      typeof ov.maxConsultants === 'number' && ov.maxConsultants >= 1
+        ? Math.round(ov.maxConsultants)
+        : base.maxConsultants;
+    const maxClients =
+      typeof ov.maxClients === 'number' && ov.maxClients >= 1
+        ? Math.round(ov.maxClients)
+        : base.maxClients;
+    const maxHrUsers =
+      typeof ov.maxHrUsers === 'number' && ov.maxHrUsers >= 1
+        ? Math.round(ov.maxHrUsers)
+        : base.maxHrUsers;
+    const maxManagers =
+      typeof ov.maxManagers === 'number' && ov.maxManagers >= 1
+        ? Math.round(ov.maxManagers)
+        : base.maxManagers;
+    const monthlyFeeUsd =
+      typeof ov.monthlyFeeUsd === 'number' && ov.monthlyFeeUsd >= 0
+        ? Number(ov.monthlyFeeUsd.toFixed(2))
+        : base.monthlyFeeUsd;
+    const annualDiscountPct =
+      typeof ov.annualDiscountPct === 'number' && ov.annualDiscountPct >= 0 && ov.annualDiscountPct <= 60
+        ? Math.round(ov.annualDiscountPct)
+        : base.annualDiscountPct;
+    const trialDays =
+      typeof ov.trialDays === 'number' && ov.trialDays >= 0
+        ? Math.round(ov.trialDays)
+        : base.trialDays;
+    const extraConsultantUsd =
+      typeof ov.extraConsultantUsd === 'number' && ov.extraConsultantUsd >= 0
+        ? Number(ov.extraConsultantUsd.toFixed(2))
+        : base.extraConsultantUsd;
+    const estimatedCostPerTenantUsd =
+      typeof ov.estimatedCostPerTenantUsd === 'number' && ov.estimatedCostPerTenantUsd >= 0
+        ? Number(ov.estimatedCostPerTenantUsd.toFixed(2))
+        : base.estimatedCostPerTenantUsd;
+
+    const highlights = [...base.highlights];
+    if (id === 'corporativo') {
+      highlights[0] = `251 a 500+ consultores ($${monthlyFeeUsd} + $${(extraConsultantUsd ?? CORPORATIVO_EXTRA_SEAT_USD).toFixed(2)}/extra)`;
+    } else {
+      highlights[0] = `Hasta ${maxConsultants} consultores activos`;
+    }
+    highlights[1] = isUnlimitedClients(maxClients)
+      ? 'Clientes finales ilimitados'
+      : `Hasta ${maxClients} ${maxClients === 1 ? 'cliente final' : 'clientes finales'}`;
+    highlights[2] = `${maxHrUsers} ${maxHrUsers === 1 ? 'usuario' : 'usuarios'} RR.HH. + ${maxManagers} ${maxManagers === 1 ? 'Gerente' : 'Gerentes'}`;
+
+    result[id] = {
+      ...base,
+      label: ov.label?.trim() || base.label,
+      monthlyFeeUsd,
+      annualDiscountPct,
+      trialDays,
+      maxConsultants,
+      maxClients,
+      unlimitedClients: isUnlimitedClients(maxClients),
+      maxHrUsers,
+      maxManagers,
+      extraConsultantUsd,
+      estimatedCostPerTenantUsd,
+      highlights,
+    };
+  }
+  return result;
+}
+
+export function calculatePlanMonthlyBaseUsd(
+  plan: SaasPlan,
+  consultants?: number,
+  catalog: Record<SaasPlan, SaasPlanSpec> = SAAS_PLANS
+): number {
+  const spec = catalog[plan] || SAAS_PLANS[plan];
   if (spec.monthlyFeeUsd === 0) return 0;
   if (plan === 'corporativo') {
-    const seats = Math.max(CORPORATIVO_BASE_SEATS + 1, Math.round(consultants || CORPORATIVO_DEFAULT_SEATS));
-    const extras = Math.max(0, seats - CORPORATIVO_BASE_SEATS);
-    return Number((spec.monthlyFeeUsd + extras * CORPORATIVO_EXTRA_SEAT_USD).toFixed(2));
+    const baseSeats = spec.includedConsultants ?? CORPORATIVO_BASE_SEATS;
+    const extraRate = spec.extraConsultantUsd ?? CORPORATIVO_EXTRA_SEAT_USD;
+    const seats = Math.max(baseSeats + 1, Math.round(consultants || CORPORATIVO_DEFAULT_SEATS));
+    const extras = Math.max(0, seats - baseSeats);
+    return Number((spec.monthlyFeeUsd + extras * extraRate).toFixed(2));
   }
   return spec.monthlyFeeUsd;
 }
@@ -199,11 +284,12 @@ export function calculatePlanMonthlyBaseUsd(plan: SaasPlan, consultants?: number
 export function planEffectiveMonthlyUsd(
   plan: SaasPlan,
   cycle: BillingCycle,
-  consultants?: number
+  consultants?: number,
+  catalog: Record<SaasPlan, SaasPlanSpec> = SAAS_PLANS
 ): number {
-  const baseMonthly = calculatePlanMonthlyBaseUsd(plan, consultants);
+  const baseMonthly = calculatePlanMonthlyBaseUsd(plan, consultants, catalog);
   if (baseMonthly === 0) return 0;
-  const spec = SAAS_PLANS[plan];
+  const spec = catalog[plan] || SAAS_PLANS[plan];
   if (cycle === 'anual') {
     return Number((baseMonthly * (1 - spec.annualDiscountPct / 100)).toFixed(2));
   }
@@ -213,9 +299,10 @@ export function planEffectiveMonthlyUsd(
 export function planPriceUsd(
   plan: SaasPlan,
   cycle: BillingCycle,
-  consultants?: number
+  consultants?: number,
+  catalog: Record<SaasPlan, SaasPlanSpec> = SAAS_PLANS
 ): number {
-  const effectiveMonthly = planEffectiveMonthlyUsd(plan, cycle, consultants);
+  const effectiveMonthly = planEffectiveMonthlyUsd(plan, cycle, consultants, catalog);
   if (effectiveMonthly === 0) return 0;
   if (cycle === 'anual') {
     return Math.round(effectiveMonthly * 12);
@@ -226,15 +313,113 @@ export function planPriceUsd(
 export function costPerConsultantUsd(
   plan: SaasPlan,
   cycle: BillingCycle,
-  consultants?: number
+  consultants?: number,
+  catalog: Record<SaasPlan, SaasPlanSpec> = SAAS_PLANS
 ): number {
-  const spec = SAAS_PLANS[plan];
+  const spec = catalog[plan] || SAAS_PLANS[plan];
   const seats =
     plan === 'corporativo'
-      ? Math.max(CORPORATIVO_BASE_SEATS + 1, Math.round(consultants || CORPORATIVO_DEFAULT_SEATS))
+      ? Math.max((spec.includedConsultants ?? CORPORATIVO_BASE_SEATS) + 1, Math.round(consultants || CORPORATIVO_DEFAULT_SEATS))
       : spec.maxConsultants;
   if (seats <= 0) return 0;
-  return planEffectiveMonthlyUsd(plan, cycle, seats) / seats;
+  return planEffectiveMonthlyUsd(plan, cycle, seats, catalog) / seats;
+}
+
+export function todayIsoDateLocal(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function computeCoverageEndDate(startIso: string, cycle: BillingCycle): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec((startIso || '').trim());
+  const base = match
+    ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+    : new Date();
+  const next = new Date(base.getTime());
+  if (cycle === 'anual') {
+    next.setFullYear(next.getFullYear() + 1);
+    next.setDate(next.getDate() - 1);
+  } else {
+    next.setMonth(next.getMonth() + 1);
+    next.setDate(next.getDate() - 1);
+  }
+  const y = next.getFullYear();
+  const m = String(next.getMonth() + 1).padStart(2, '0');
+  const day = String(next.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function formatIsoDateShortEs(isoDate?: string): string {
+  if (!isoDate) return '';
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDate.trim());
+  if (!match) return isoDate;
+  return `${match[3]}/${match[2]}/${match[1]}`;
+}
+
+export function formatPeriodRangeLabel(startIso?: string, endIso?: string): string {
+  const s = formatIsoDateShortEs(startIso);
+  const e = formatIsoDateShortEs(endIso);
+  if (s && e) return `${s} – ${e}`;
+  if (s) return `Desde ${s}`;
+  return '';
+}
+
+export function normalizeDomain(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^@+/, '')
+    .replace(/\/.*$/, '')
+    .replace(/\s+/g, '');
+}
+
+export function parseDomainsInput(raw: string): string[] {
+  const parts = raw
+    .split(/[,;\n\s]+/)
+    .map(normalizeDomain)
+    .filter((d) => d.includes('.') && d.length >= 3 && d.length <= 80);
+  return Array.from(new Set(parts)).slice(0, 10);
+}
+
+export function extractEmailDomain(email: string): string {
+  const clean = email.trim().toLowerCase();
+  const idx = clean.lastIndexOf('@');
+  if (idx < 0) return '';
+  return clean.slice(idx + 1).trim();
+}
+
+export function domainMatchesConsultora(emailDomain: string, consultoraDomains: string[]): boolean {
+  const clean = normalizeDomain(emailDomain);
+  if (!clean) return false;
+  return consultoraDomains.some((d) => {
+    const norm = normalizeDomain(d);
+    if (!norm) return false;
+    return clean === norm || clean.endsWith(`.${norm}`);
+  });
+}
+
+export function checkEmailDomainAdvisory(
+  email: string,
+  consultoraDomains: string[]
+): { mismatch: boolean; domain: string; message: string } {
+  const clean = email.trim().toLowerCase();
+  if (!clean.includes('@')) return { mismatch: false, domain: '', message: '' };
+  const domain = extractEmailDomain(clean);
+  if (!domain || !domain.includes('.') || consultoraDomains.length === 0) {
+    return { mismatch: false, domain, message: '' };
+  }
+  if (domainMatchesConsultora(domain, consultoraDomains)) {
+    return { mismatch: false, domain, message: '' };
+  }
+  return {
+    mismatch: true,
+    domain,
+    message: `Aviso: @${domain} no está en los dominios principales (${consultoraDomains.join(', ')}). Puedes registrarlo igual; su acceso quedará habilitado.`,
+  };
 }
 
 export function formatUsd(value: number): string {

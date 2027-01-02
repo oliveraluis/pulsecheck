@@ -3,7 +3,8 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
-  Globe,
+  ChevronDown,
+  ChevronUp,
   Loader2,
   Moon,
   Sun,
@@ -15,8 +16,8 @@ import {
   SAAS_PLANS,
   SAAS_PLAN_ORDER,
   costPerConsultantUsd,
+  domainMatchesConsultora,
   formatClientsQuota,
-  formatPenExactFromUsd,
   formatPenFromUsd,
   formatUsd,
   formatUsdExact,
@@ -25,7 +26,6 @@ import {
   planPriceUsd,
 } from '../lib/saasPlans';
 import {
-  isPlatformPreviewHostname,
   sanitizeSubdomainSlug,
   stripEnvSuffixFromSlug,
   tenantEntryDisplayUrl,
@@ -39,6 +39,7 @@ import type {
   TenantDirectoryEntry,
   TenantLead,
 } from '../types';
+import { KaypiLogoMark } from './KaypiLogoMark';
 
 export interface NewLeadInput {
   companyName: string;
@@ -73,23 +74,8 @@ const CONSULTANT_SCALE: readonly number[] = [
   285, 320, 355, 390, 425, 460, 495, 530, 565, 600,
 ];
 
-const CONSULTANT_TICKS: readonly { value: number; label: string; posClass: string }[] = [
-  { value: 5, label: '5', posClass: 'left-0' },
-  { value: 15, label: '15', posClass: 'left-[calc(20%+4.8px)] -translate-x-1/2' },
-  { value: 30, label: '30', posClass: 'left-[calc(40%+1.6px)] -translate-x-1/2' },
-  { value: 100, label: '100', posClass: 'left-[calc(60%-1.6px)] -translate-x-1/2' },
-  { value: 250, label: '250', posClass: 'left-[calc(80%-4.8px)] -translate-x-1/2' },
-  { value: 600, label: '600', posClass: 'right-0' },
-];
-
 const CLIENT_SLIDER_MIN = 1;
 const CLIENT_SLIDER_MAX = 20;
-const CLIENT_TICKS: readonly { value: number; label: string; posClass: string }[] = [
-  { value: 1, label: '1', posClass: 'left-0' },
-  { value: 3, label: '3', posClass: 'left-[calc(10.53%+6.3px)] -translate-x-1/2' },
-  { value: 10, label: '10', posClass: 'left-[calc(47.37%+0.4px)] -translate-x-1/2' },
-  { value: 20, label: '20+ (Ilim.)', posClass: 'right-0' },
-];
 
 function findNearestConsultantIndex(value: number): number {
   let bestIdx = 0;
@@ -124,61 +110,21 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
   onSimulateUnknownSubdomain,
   onSubmitLead,
 }) => {
-  const rate = exchangeRate > 0 ? exchangeRate : DEFAULT_USD_TO_PEN;
-
-  // Interactive simulator state for prospective consultoras
-  const [simConsultants, setSimConsultants] = useState<number>(45);
-  const [consultantsDraft, setConsultantsDraft] = useState<string>('45');
-  const [simClients, setSimClients] = useState<number>(4);
-  const [clientsDraft, setClientsDraft] = useState<string>('4');
-  const [simCycle, setSimCycle] = useState<BillingCycle>('mensual');
-  const [simRate, setSimRate] = useState<number>(rate);
-
-  const consultantSliderIndex = useMemo(
-    () => findNearestConsultantIndex(simConsultants),
-    [simConsultants]
-  );
-
-  const updateConsultants = (next: number) => {
-    const clamped = Math.max(1, Math.min(1000, Math.round(next)));
-    setSimConsultants(clamped);
-    setConsultantsDraft(String(clamped));
-  };
-
-  const updateClients = (next: number) => {
-    const clamped = Math.max(1, Math.min(100, Math.round(next)));
-    setSimClients(clamped);
-    setClientsDraft(String(clamped));
-  };
-
-  const recommendedPlan = useMemo(
-    () => recommendPlanForUsage(simConsultants, simClients),
-    [simConsultants, simClients]
-  );
-  const recSpec = SAAS_PLANS[recommendedPlan];
-  const recMonthlyUsd = planEffectiveMonthlyUsd(
-    recommendedPlan,
-    simCycle,
-    recommendedPlan === 'corporativo' ? simConsultants : undefined
-  );
-  const recTotalUsd = planPriceUsd(
-    recommendedPlan,
-    simCycle,
-    recommendedPlan === 'corporativo' ? simConsultants : undefined
-  );
-  const recUnitUsd = costPerConsultantUsd(
-    recommendedPlan,
-    simCycle,
-    recommendedPlan === 'corporativo' ? simConsultants : undefined
-  );
-
-  // Hero portal finder state (Marcha Blanca / Production clean entry)
-  const [heroMode, setHeroMode] = useState<'production' | 'qa'>('production');
-  const [workspaceSlugInput, setWorkspaceSlugInput] = useState('');
+  // Single clear workspace entry state
+  const [workspaceInput, setWorkspaceInput] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
   const [resolvingWorkspace, setResolvingWorkspace] = useState(false);
+  const [showDevSpaces, setShowDevSpaces] = useState(false);
 
-  // Lead form state
+  // Unified calm pricing estimator + progressive disclosure comparison
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>('anual');
+  const [simConsultants, setSimConsultants] = useState<number>(30);
+  const [simClients, setSimClients] = useState<number>(3);
+  const [showAllPlans, setShowAllPlans] = useState<boolean>(false);
+
+  const effectiveRate = exchangeRate > 0 ? exchangeRate : DEFAULT_USD_TO_PEN;
+
+  // Trial request form state
   const [companyName, setCompanyName] = useState('');
   const [slugInput, setSlugInput] = useState(initialRequestedSlug || '');
   const [contactName, setContactName] = useState('');
@@ -186,71 +132,106 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
   const [contactPhone, setContactPhone] = useState('');
   const [leadPlan, setLeadPlan] = useState<SaasPlan>('freemium');
   const [leadNotes, setLeadNotes] = useState('');
-  const [formError, setFormError] = useState('');
   const [submittedLead, setSubmittedLead] = useState<TenantLead | null>(null);
+  const [formError, setFormError] = useState('');
 
-  const effectiveHeroMode = APP_CONFIG.isProduction ? 'production' : heroMode;
-  const trimmedWorkspaceInput = workspaceSlugInput.trim();
-  const isIdentifierMode =
-    trimmedWorkspaceInput.includes('@') || /^\d{6,15}$/.test(trimmedWorkspaceInput.replace(/\s+/g, ''));
+  const activeTenants = useMemo(
+    () => tenants.filter((t) => t.status !== 'suspendido'),
+    [tenants]
+  );
 
-  const cleanWorkspaceSlug = useMemo(() => {
-    if (isIdentifierMode) return '';
-    const withoutDomain = trimmedWorkspaceInput
-      .toLowerCase()
-      .replace(/^https?:\/\//, '')
-      .split('/')[0]
-      .replace(new RegExp(`\\.${APP_CONFIG.saasBaseDomain.replace(/\./g, '\\.')}$`), '');
-    return stripEnvSuffixFromSlug(withoutDomain);
-  }, [trimmedWorkspaceInput, isIdentifierMode]);
+  const recommendedPlanId = useMemo(
+    () => recommendPlanForUsage(simConsultants, simClients),
+    [simConsultants, simClients]
+  );
+  const recommendedPlan = SAAS_PLANS[recommendedPlanId];
+
+  const simMonthlyUsd = useMemo(
+    () => planEffectiveMonthlyUsd(recommendedPlanId, billingCycle, simConsultants),
+    [recommendedPlanId, billingCycle, simConsultants]
+  );
+  const simBilledUsd = useMemo(
+    () => planPriceUsd(recommendedPlanId, billingCycle, simConsultants),
+    [recommendedPlanId, billingCycle, simConsultants]
+  );
+  const simAnnualSavingsUsd = useMemo(() => {
+    const monthlyBase = planEffectiveMonthlyUsd(recommendedPlanId, 'mensual', simConsultants);
+    const annualEffective = planEffectiveMonthlyUsd(recommendedPlanId, 'anual', simConsultants);
+    return Math.max(0, (monthlyBase - annualEffective) * 12);
+  }, [recommendedPlanId, simConsultants]);
+
+  const simCostPerUserUsd = useMemo(
+    () => costPerConsultantUsd(recommendedPlanId, billingCycle, simConsultants),
+    [recommendedPlanId, billingCycle, simConsultants]
+  );
+
+  const consultantSliderIndex = useMemo(
+    () => findNearestConsultantIndex(simConsultants),
+    [simConsultants]
+  );
+
+  const cleanLeadSlug = sanitizeSubdomainSlug(slugInput || companyName);
+  const slugTaken = useMemo(() => {
+    if (!cleanLeadSlug) return false;
+    return tenants.some((t) => t.slug === cleanLeadSlug);
+  }, [tenants, cleanLeadSlug]);
 
   const handleWorkspaceLookup = async (e: React.FormEvent) => {
     e.preventDefault();
     setWorkspaceError('');
-    const raw = trimmedWorkspaceInput.toLowerCase();
+    const raw = workspaceInput.trim();
     if (!raw) {
-      setWorkspaceError('Ingresa el subdominio de tu consultora (ej: idm) o tu correo corporativo.');
+      setWorkspaceError('Ingresa tu correo corporativo, DNI o el nombre de tu empresa.');
       return;
     }
 
-    // 1) Auto-discovery by email or DNI/phone (solves "which consultora do I belong to?")
-    if (isIdentifierMode) {
-      setResolvingWorkspace(true);
-      const localMatch = tenants.find(
-        (t) =>
-          t.managerEmail.toLowerCase() === raw ||
-          t.hrEmail.toLowerCase() === raw ||
-          (t.staffAccounts || []).some((s) => s.email.toLowerCase() === raw)
-      );
-      if (localMatch) {
-        setResolvingWorkspace(false);
-        onOpenLogin(localMatch.id, raw);
-        return;
-      }
+    const lower = raw.toLowerCase();
+    const looksLikeEmailOrDni = lower.includes('@') || /^\d{6,12}$/.test(lower);
 
-      const remote = await resolveCrossDeviceUser(raw);
-      setResolvingWorkspace(false);
-      if (remote.rateLimited) {
-        setWorkspaceError('Demasiados intentos. Espera un momento e intenta nuevamente.');
-        return;
-      }
-      if (remote.entry) {
-        if (onResolvedRemoteUser) {
-          onResolvedRemoteUser(remote.entry, raw);
-        } else {
-          onOpenLogin(remote.entry.tenantId, raw);
+    // 1. Cross-device user lookup (email or DNI)
+    if (looksLikeEmailOrDni) {
+      if (lower.includes('@')) {
+        const directManagerOrHr = tenants.find(
+          (t) =>
+            t.managerEmail.toLowerCase() === lower ||
+            (t.hrEmail && t.hrEmail.toLowerCase() === lower) ||
+            (t.staffAccounts || []).some((s) => s.email.toLowerCase() === lower)
+        );
+        if (directManagerOrHr) {
+          if (directManagerOrHr.status === 'suspendido') {
+            setWorkspaceError(`El espacio de ${directManagerOrHr.name} se encuentra suspendido.`);
+            return;
+          }
+          onOpenLogin(directManagerOrHr.id, raw);
+          return;
         }
-        return;
       }
 
-      // Fallback: match corporate email domain against known consultoras
-      if (raw.includes('@')) {
-        const domain = raw.split('@')[1]?.trim();
-        const domainMatch = domain
-          ? tenants.find((t) =>
-              t.domains.some((d) => d.trim().toLowerCase() === domain)
-            )
-          : undefined;
+      setResolvingWorkspace(true);
+      try {
+        const remoteLookup = await resolveCrossDeviceUser(raw);
+        if (remoteLookup.rateLimited) {
+          setWorkspaceError('Demasiados intentos en pocos segundos. Espera un momento e intenta de nuevo.');
+          return;
+        }
+        if (remoteLookup.entry) {
+          if (onResolvedRemoteUser) {
+            onResolvedRemoteUser(remoteLookup.entry, raw);
+            return;
+          }
+          onOpenLogin(remoteLookup.entry.tenantId, raw);
+          return;
+        }
+      } finally {
+        setResolvingWorkspace(false);
+      }
+
+      // Domain fallback for emails
+      if (lower.includes('@')) {
+        const emailDomain = lower.split('@')[1] || '';
+        const domainMatch = tenants.find((t) =>
+          domainMatchesConsultora(emailDomain, t.domains || [])
+        );
         if (domainMatch) {
           onOpenLogin(domainMatch.id, raw);
           return;
@@ -258,85 +239,70 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
       }
 
       setWorkspaceError(
-        'No encontramos una cuenta asociada a este correo o DNI. Verifica que RR.HH. te haya registrado o escribe el subdominio de tu consultora.'
+        'No encontramos ese correo o DNI registrado todavía. Si ya eres parte de un equipo, solicita a RR.HH. que te habilite.'
       );
       return;
     }
 
-    // 2) Subdomain lookup (automatically strips -qa/-dev/-staging and full domain if pasted)
-    if (!cleanWorkspaceSlug) {
-      setWorkspaceError('Ingresa el identificador de tu consultora (ej: idm) o tu correo.');
-      return;
-    }
-    const match = tenants.find((t) => t.slug === cleanWorkspaceSlug);
-    if (match) {
-      const targetHost = tenantSubdomainUrl(match.slug);
-      if (
-        typeof window !== 'undefined' &&
-        !isPlatformPreviewHostname(window.location.hostname) &&
-        window.location.hostname.toLowerCase() !== targetHost
-      ) {
-        window.location.assign(`https://${targetHost}`);
+    // 2. Subdomain / company name lookup
+    const firstSegment = lower
+      .replace(/^https?:\/\//, '')
+      .replace(/\/.*$/, '')
+      .split('.')[0];
+    const clean = sanitizeSubdomainSlug(firstSegment);
+    const cleanWithoutEnvSuffix = stripEnvSuffixFromSlug(clean);
+
+    const found = tenants.find(
+      (t) =>
+        t.slug === clean ||
+        t.slug === cleanWithoutEnvSuffix ||
+        `${t.slug}${APP_CONFIG.subdomainSuffix}` === clean ||
+        t.name.toLowerCase().includes(lower)
+    );
+    if (found) {
+      if (found.status === 'suspendido') {
+        setWorkspaceError(`El portal ${found.name} está suspendido temporalmente.`);
         return;
       }
-      onOpenLogin(match.id);
+      onOpenLogin(found.id);
       return;
     }
 
-    // Check Firestore /tenantDirectory/{slug} for consultoras created on another device
     setResolvingWorkspace(true);
-    const remoteTenant = await resolveCrossDeviceTenant(cleanWorkspaceSlug);
-    setResolvingWorkspace(false);
-    if (remoteTenant) {
-      if (onResolvedRemoteTenant) {
-        onResolvedRemoteTenant(remoteTenant);
-      } else {
+    try {
+      const remoteTenant = await resolveCrossDeviceTenant(cleanWithoutEnvSuffix || clean);
+      if (remoteTenant) {
+        if (remoteTenant.status === 'suspendido') {
+          setWorkspaceError(`El portal ${remoteTenant.name} está suspendido temporalmente.`);
+          return;
+        }
+        if (onResolvedRemoteTenant) {
+          onResolvedRemoteTenant(remoteTenant);
+          return;
+        }
         onOpenLogin(remoteTenant.tenantId);
+        return;
       }
-      return;
+    } finally {
+      setResolvingWorkspace(false);
     }
 
-    onSimulateUnknownSubdomain(cleanWorkspaceSlug);
-  };
-
-  const cleanLeadSlug = useMemo(
-    () => sanitizeSubdomainSlug(slugInput || companyName),
-    [slugInput, companyName]
-  );
-
-  const slugTaken = useMemo(
-    () => Boolean(cleanLeadSlug && tenants.some((t) => t.slug === cleanLeadSlug)),
-    [cleanLeadSlug, tenants]
-  );
-
-  const handleApplySimulatorToForm = () => {
-    setLeadPlan(recommendedPlan);
-    setSubmittedLead(null);
-    const el = document.getElementById('solicitar');
-    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    onSimulateUnknownSubdomain(cleanWithoutEnvSuffix || clean || raw);
   };
 
   const handleLeadSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
-    if (companyName.trim().length < 2) {
-      setFormError('Ingresa el nombre de tu consultora.');
+    if (!companyName.trim() || !contactName.trim() || !contactEmail.trim()) {
+      setFormError('Completa el nombre de tu empresa, tu nombre y tu correo corporativo.');
       return;
     }
-    if (!cleanLeadSlug) {
-      setFormError('Define el subdominio que deseas usar.');
+    if (!cleanLeadSlug || cleanLeadSlug.length < 2) {
+      setFormError('Elige un nombre corto para tu portal (mínimo 2 letras).');
       return;
     }
     if (slugTaken) {
-      setFormError(`El subdominio ${cleanLeadSlug}.${APP_CONFIG.saasBaseDomain} ya está en uso.`);
-      return;
-    }
-    if (contactName.trim().length < 2) {
-      setFormError('Ingresa el nombre del contacto principal.');
-      return;
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail.trim())) {
-      setFormError('Ingresa un correo corporativo válido.');
+      setFormError(`"${cleanLeadSlug}" ya está en uso. Prueba con otra variación.`);
       return;
     }
 
@@ -352,61 +318,52 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
       notes: leadNotes.trim(),
     });
     setSubmittedLead(created);
-    setCompanyName('');
-    setSlugInput('');
-    setContactName('');
-    setContactEmail('');
-    setContactPhone('');
-    setLeadNotes('');
+  };
+
+  const scrollToTrialWithPlan = (plan: SaasPlan) => {
+    setLeadPlan(plan);
+    setSubmittedLead(null);
+    document.getElementById('solicitar')?.scrollIntoView({ behavior: 'smooth' });
   };
 
   return (
-    <div className="min-h-screen bg-[#F4F5F7] dark:bg-[#1D2125] text-[#172B4D] dark:text-[#B6C2CF] flex flex-col">
-      {/* 3-Zone Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF]/95 dark:bg-[#22272B]/95 backdrop-blur-md">
-        <div className="mx-auto max-w-6xl px-5 h-16 flex items-center justify-between gap-8">
-          <a
-            href="#inicio"
-            className="text-lg font-bold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] whitespace-nowrap shrink-0"
-          >
-            {APP_CONFIG.appName}
+    <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#1D2125] text-[#172B4D] dark:text-[#B6C2CF] flex flex-col">
+      {/* Calm 3-zone header: Brand | 3 links | Theme + Single Primary Action */}
+      <header className="sticky top-0 z-30 border-b border-[#E4E6EB] dark:border-[#2C333A] bg-[#F7F8FA]/95 dark:bg-[#1D2125]/95 backdrop-blur">
+        <div className="mx-auto max-w-5xl px-5 sm:px-6 h-16 flex items-center justify-between gap-6">
+          <a href="#" className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+            <KaypiLogoMark size="md" />
+            <span className="text-lg font-bold tracking-tight text-[#172B4D] dark:text-[#E2E8F0]">
+              {APP_CONFIG.appName}
+            </span>
           </a>
 
-          <nav
-            aria-label="Navegación principal"
-            className="hidden md:flex items-center gap-6 text-sm font-medium text-[#5E6C84] dark:text-[#8C9BAB]"
-          >
+          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
             <a
-              href="#plataforma"
-              className="hover:text-[#172B4D] dark:hover:text-[#B6C2CF] hover:underline underline-offset-4 transition whitespace-nowrap shrink-0"
+              href="#como-funciona"
+              className="hover:text-[#172B4D] dark:hover:text-[#E2E8F0] transition whitespace-nowrap"
             >
-              Plataforma
-            </a>
-            <a
-              href="#simulador"
-              className="hover:text-[#172B4D] dark:hover:text-[#B6C2CF] hover:underline underline-offset-4 transition whitespace-nowrap shrink-0"
-            >
-              Simulador
+              Cómo funciona
             </a>
             <a
               href="#planes"
-              className="hover:text-[#172B4D] dark:hover:text-[#B6C2CF] hover:underline underline-offset-4 transition whitespace-nowrap shrink-0"
+              className="hover:text-[#172B4D] dark:hover:text-[#E2E8F0] transition whitespace-nowrap"
             >
               Planes
             </a>
             <a
               href="#solicitar"
-              className="hover:text-[#172B4D] dark:hover:text-[#B6C2CF] hover:underline underline-offset-4 transition whitespace-nowrap shrink-0"
+              className="hover:text-[#172B4D] dark:hover:text-[#E2E8F0] transition whitespace-nowrap"
             >
-              Solicitar prueba
+              Probar gratis
             </a>
           </nav>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={onToggleTheme}
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-md text-[#5E6C84] dark:text-[#8C9BAB] hover:bg-[#EBECF0] dark:hover:bg-[#2C333A] transition"
+              className="h-9 w-9 flex items-center justify-center rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#E2E8F0] transition"
               aria-label="Cambiar tema claro u oscuro"
             >
               {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -414,697 +371,573 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
             <button
               type="button"
               onClick={() => onOpenLogin()}
-              className="rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2 text-xs font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition whitespace-nowrap shrink-0 min-h-[38px]"
+              className="rounded-lg bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition whitespace-nowrap shrink-0"
             >
-              Iniciar sesión
+              Ingresar
             </button>
           </div>
         </div>
       </header>
 
-      <main id="inicio" className="flex-1">
-        {/* Hero Section */}
-        <section className="mx-auto max-w-6xl px-5 pt-12 pb-16 lg:pt-16 lg:pb-20">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
-            <div className="lg:col-span-7 flex flex-col justify-center space-y-6">
-              <div className="space-y-4">
-                <p className="text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
-                  SaaS multi-consultora · Perú · Ley N° 29733
-                </p>
-                <h1 className="text-[clamp(2rem,3.6vw,3.15rem)] leading-[1.1] font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] text-balance">
-                  Control de asistencia para consultoras con subdominio propio y datos cifrados.
-                </h1>
-                <p className="text-[15px] sm:text-base leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB] max-w-2xl">
-                  Cada consultora opera en su dirección dedicada ({`tuempresa.${APP_CONFIG.saasBaseDomain}`}) con clientes aislados, aprobaciones con segregación de funciones y cero rastreo GPS crudo. Empieza con 30 días gratis para hasta 15 consultores.
-                </p>
-              </div>
+      <main className="flex-1">
+        {/* HERO: Single focal message on left + Single calm workspace entry card on right */}
+        <section className="mx-auto max-w-5xl px-5 sm:px-6 pt-14 pb-20 sm:pt-20 sm:pb-28">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-14 items-center">
+            <div className="lg:col-span-6 space-y-6">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#0052CC] dark:text-[#579DFF]">
+                {APP_CONFIG.appName} · Gestión humana y asistencia
+              </p>
 
-              <div className="flex flex-wrap items-center gap-4">
+              <h1 className="text-4xl sm:text-5xl font-bold tracking-tight leading-[1.08] text-[#172B4D] dark:text-[#F1F5F9] text-balance">
+                Tu equipo, siempre presente.
+              </h1>
+
+              <p className="text-base sm:text-lg leading-relaxed text-[#5E6C84] dark:text-[#9FADBC] max-w-lg">
+                Asistencia diaria sin fricción, aprobaciones claras y reportes listos para tu consultora. Sin planillas sueltas y respetando la privacidad de cada persona.
+              </p>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
                 <a
                   href="#solicitar"
-                  className="inline-flex items-center gap-2 rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-5 py-2.5 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition whitespace-nowrap shrink-0 min-h-[42px]"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] px-5 py-3 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition whitespace-nowrap"
                 >
                   Probar 30 días gratis
                   <ArrowRight className="h-4 w-4" />
                 </a>
                 <a
-                  href="#simulador"
-                  className="text-sm font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline underline-offset-4 whitespace-nowrap shrink-0"
+                  href="#planes"
+                  className="inline-flex items-center rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-5 py-3 text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#EBECF0] dark:hover:bg-[#2C333A] transition whitespace-nowrap"
                 >
-                  Simular plan y costo
+                  Calcular precio
                 </a>
               </div>
 
-              <div className="pt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-                <span>15 consultores en prueba</span>
-                <span aria-hidden="true">·</span>
-                <span>1 cliente final incluido</span>
-                <span aria-hidden="true">·</span>
-                <span>RR.HH. y Gerente aparte</span>
-                <span aria-hidden="true">·</span>
-                <span>IGV (18%) incluido</span>
-              </div>
+              <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] pt-1">
+                Hasta 15 personas gratis por 30 días · Sin tarjeta · Cumplimiento Ley N° 29733
+              </p>
             </div>
 
-            {/* Right Column: Marcha Blanca Workspace Finder (Prod) / QA Switcher (DEV & QA only) */}
-            <div className="lg:col-span-5 rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 flex flex-col justify-between gap-6">
-              {!APP_CONFIG.isProduction && (
-                <div className="flex items-center justify-between gap-3 pb-4 border-b border-[#DFE1E6] dark:border-[#38414A]">
-                  <span className="text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
-                    Entorno {APP_CONFIG.envLabel}
-                  </span>
-                  <div className="inline-flex items-center gap-1 rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125] p-1 border border-[#DFE1E6] dark:border-[#38414A]">
-                    <button
-                      type="button"
-                      onClick={() => setHeroMode('production')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition whitespace-nowrap shrink-0 ${
-                        effectiveHeroMode === 'production'
-                          ? 'bg-[#FFFFFF] dark:bg-[#22272B] text-[#0052CC] dark:text-[#579DFF]'
-                          : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]'
-                      }`}
-                    >
-                      Vista Marcha Blanca
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setHeroMode('qa')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition whitespace-nowrap shrink-0 ${
-                        effectiveHeroMode === 'qa'
-                          ? 'bg-[#FFFFFF] dark:bg-[#22272B] text-[#0052CC] dark:text-[#579DFF]'
-                          : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]'
-                      }`}
-                    >
-                      Accesos {APP_CONFIG.envLabel}
-                    </button>
-                  </div>
+            {/* Right: Focused Entry Card (Hick's Law — 1 input, 1 primary CTA) */}
+            <div className="lg:col-span-6">
+              <div className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] p-6 sm:p-8 shadow-[0_8px_30px_rgba(23,43,77,0.04)] dark:shadow-none space-y-5">
+                <div className="space-y-1.5">
+                  <h2 className="text-lg font-semibold tracking-tight text-[#172B4D] dark:text-[#F1F5F9]">
+                    ¿Ya tienes cuenta en {APP_CONFIG.appName}?
+                  </h2>
+                  <p className="text-sm text-[#5E6C84] dark:text-[#9FADBC] leading-relaxed">
+                    Escribe tu correo corporativo, tu DNI o el nombre de tu empresa y te llevamos directo a tu espacio.
+                  </p>
                 </div>
-              )}
 
-              {effectiveHeroMode === 'production' ? (
-                <>
-                  <form onSubmit={handleWorkspaceLookup} className="space-y-4">
-                    <div>
-                      <h2 className="text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                        Ingresa a tu espacio corporativo
-                      </h2>
-                      <p className="mt-1 text-xs leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB]">
-                        Escribe el subdominio de tu consultora o directamente tu correo corporativo / DNI para detectar tu portal automáticamente.
-                      </p>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="workspace-slug-input"
-                        className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
-                      >
-                        Subdominio o correo corporativo
-                      </label>
-                      <div className="flex items-stretch rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] focus-within:border-[#0052CC] dark:focus-within:border-[#579DFF] overflow-hidden">
-                        <input
-                          id="workspace-slug-input"
-                          type="text"
-                          value={workspaceSlugInput}
-                          onChange={(e) => {
-                            setWorkspaceSlugInput(e.target.value);
-                            if (workspaceError) setWorkspaceError('');
-                          }}
-                          placeholder="tuempresa o tu@correo.pe"
-                          autoComplete="off"
-                          spellCheck={false}
-                          className="min-w-0 flex-1 bg-transparent px-3 py-2.5 text-sm font-mono text-[#172B4D] dark:text-[#B6C2CF] focus:outline-none"
-                        />
-                        {!isIdentifierMode && (
-                          <span className="flex items-center px-3 text-xs font-mono text-[#5E6C84] dark:text-[#8C9BAB] border-l border-[#DFE1E6] dark:border-[#38414A] bg-[#EBECF0]/60 dark:bg-[#22272B] whitespace-nowrap shrink-0">
-                            {APP_CONFIG.subdomainSuffix}.{APP_CONFIG.saasBaseDomain}
-                          </span>
-                        )}
-                      </div>
-                      {!isIdentifierMode && cleanWorkspaceSlug && (
-                        <p className="flex items-center gap-1.5 text-[11px] font-mono text-[#0052CC] dark:text-[#579DFF] truncate">
-                          <Globe className="h-3 w-3 shrink-0" />
-                          <span>{tenantSubdomainUrl(cleanWorkspaceSlug)}</span>
-                        </p>
-                      )}
-                      {isIdentifierMode && (
-                        <p className="text-[11px] text-[#0052CC] dark:text-[#579DFF]">
-                          Detectaremos automáticamente tu consultora con este identificador.
-                        </p>
-                      )}
-                      {workspaceError && (
-                        <p className="text-xs text-[#DE350B] dark:text-[#F87168]">{workspaceError}</p>
-                      )}
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={resolvingWorkspace}
-                      className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2.5 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[42px] disabled:opacity-60"
+                <form onSubmit={handleWorkspaceLookup} className="space-y-4">
+                  <div>
+                    <label
+                      htmlFor="kaypi-workspace-entry"
+                      className="block text-xs font-medium text-[#5E6C84] dark:text-[#9FADBC] mb-1.5"
                     >
-                      {resolvingWorkspace ? (
-                        <>
-                          <Loader2 className="h-4 w-4 animate-spin" />
-                          Buscando tu espacio…
-                        </>
-                      ) : (
-                        <>
-                          Ir a mi portal
-                          <ArrowRight className="h-4 w-4" />
-                        </>
-                      )}
-                    </button>
-                  </form>
-
-                  <div className="pt-4 border-t border-[#DFE1E6] dark:border-[#38414A] flex flex-wrap items-center justify-between gap-2 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-                    <span>¿Aún no tienes subdominio?</span>
-                    <a
-                      href="#solicitar"
-                      className="font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline whitespace-nowrap shrink-0"
-                    >
-                      Activar prueba 30 días
-                    </a>
+                      Correo, DNI o empresa
+                    </label>
+                    <input
+                      id="kaypi-workspace-entry"
+                      type="text"
+                      value={workspaceInput}
+                      onChange={(e) => {
+                        setWorkspaceInput(e.target.value);
+                        setWorkspaceError('');
+                      }}
+                      placeholder="Ej: nombre@tuempresa.pe o tu DNI"
+                      className="w-full rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-4 py-3 text-sm text-[#172B4D] dark:text-[#E2E8F0] placeholder:text-[#8993A4] dark:placeholder:text-[#6B778C] focus:bg-[#FFFFFF] dark:focus:bg-[#1D2125] focus:border-[#0052CC] dark:focus:border-[#579DFF] focus:outline-none transition min-h-[48px]"
+                    />
                   </div>
-                </>
-              ) : (
-                <>
-                  <div className="space-y-4">
-                    <div>
-                      <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                        Accesos rápidos de prueba ({APP_CONFIG.envLabel})
-                      </h2>
-                      <p className="mt-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-                        Visible solo en entornos de desarrollo y QA. En producción se muestra únicamente el buscador de espacio corporativo.
-                      </p>
-                    </div>
 
-                    <div className="divide-y divide-[#DFE1E6] dark:divide-[#38414A]">
-                      {tenants.slice(0, 4).map((t) => (
+                  {workspaceError && (
+                    <p className="text-xs text-[#DE350B] dark:text-[#F87168] leading-relaxed">
+                      {workspaceError}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={resolvingWorkspace}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0052CC] dark:bg-[#579DFF] px-5 py-3 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[48px] disabled:opacity-60"
+                  >
+                    {resolvingWorkspace ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Buscando tu espacio…
+                      </>
+                    ) : (
+                      <>
+                        Entrar a mi espacio
+                        <ArrowRight className="h-4 w-4" />
+                      </>
+                    )}
+                  </button>
+                </form>
+
+                <div className="pt-3 border-t border-[#EBECF0] dark:border-[#2C333A] flex items-center justify-between gap-3 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+                  <span>¿Administras la plataforma?</span>
+                  <button
+                    type="button"
+                    onClick={() => onOpenLogin()}
+                    className="font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline whitespace-nowrap"
+                  >
+                    Ir al acceso general
+                  </button>
+                </div>
+              </div>
+
+              {/* Progressive disclosure for DEV/QA quick spaces — completely hidden by default */}
+              {!APP_CONFIG.isProduction && activeTenants.length > 0 && (
+                <div className="mt-4 px-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowDevSpaces((prev) => !prev)}
+                    className="inline-flex items-center gap-1.5 text-xs text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#E2E8F0] transition"
+                  >
+                    {showDevSpaces ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                    {showDevSpaces
+                      ? 'Ocultar espacios de prueba'
+                      : `Ver espacios de prueba (${APP_CONFIG.envLabel})`}
+                  </button>
+
+                  {showDevSpaces && (
+                    <div className="mt-2.5 rounded-xl border border-[#E4E6EB] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] divide-y divide-[#EBECF0] dark:divide-[#2C333A]">
+                      {activeTenants.map((tenant) => (
                         <button
-                          key={t.id}
+                          key={tenant.id}
                           type="button"
-                          onClick={() => onOpenLogin(t.id)}
-                          className="w-full py-3 flex items-center justify-between gap-3 text-left hover:bg-[#F4F5F7]/70 dark:hover:bg-[#2C333A]/60 px-2 -mx-2 rounded-md transition"
+                          onClick={() => onOpenLogin(tenant.id)}
+                          className="w-full px-4 py-2.5 text-left flex items-center justify-between gap-3 hover:bg-[#F7F8FA] dark:hover:bg-[#2C333A] transition first:rounded-t-xl last:rounded-b-xl"
                         >
                           <div className="min-w-0">
-                            <div className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF] truncate">
-                              {t.name}
-                            </div>
-                            <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#0052CC] dark:text-[#579DFF] truncate">
-                              <Globe className="h-3 w-3 shrink-0" />
-                              <span>{tenantEntryDisplayUrl(t.slug)}</span>
-                            </div>
+                            <p className="text-xs font-medium text-[#172B4D] dark:text-[#E2E8F0] truncate">
+                              {tenant.name}
+                            </p>
+                            <p className="font-mono text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] truncate">
+                              {tenantEntryDisplayUrl(tenant.slug)}
+                            </p>
                           </div>
-                          <span className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] whitespace-nowrap shrink-0">
-                            Entrar
-                          </span>
+                          <ArrowRight className="h-3.5 w-3.5 text-[#5E6C84] dark:text-[#8C9BAB] shrink-0" />
                         </button>
                       ))}
                     </div>
-                  </div>
-
-                  <div className="pt-4 border-t border-[#DFE1E6] dark:border-[#38414A] flex items-center justify-between gap-3 text-xs">
-                    <span className="text-[#5E6C84] dark:text-[#8C9BAB]">
-                      Validar subdominio inexistente
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onSimulateUnknownSubdomain('noexiste')}
-                      className="font-mono text-[11px] text-[#0052CC] dark:text-[#579DFF] hover:underline whitespace-nowrap shrink-0"
-                    >
-                      Probar {tenantSubdomainUrl('noexiste')}
-                    </button>
-                  </div>
-                </>
+                  )}
+                </div>
               )}
             </div>
           </div>
         </section>
 
-        {/* Capabilities / Editorial Numbering */}
+        {/* SECTION 2: 3 Calm Editorial Pillars (Zero technical jargon, generous breathing room) */}
         <section
-          id="plataforma"
-          className="border-y border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B]"
+          id="como-funciona"
+          className="border-t border-[#E4E6EB] dark:border-[#2C333A] bg-[#FFFFFF] dark:bg-[#22272B]"
         >
-          <div className="mx-auto max-w-6xl px-5 py-16 space-y-10">
-            <div className="max-w-2xl">
-              <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] text-balance">
-                Diseñado para consultoras de TI que asignan personal a clientes exigentes.
-              </h2>
-              <p className="mt-2 text-sm text-[#5E6C84] dark:text-[#8C9BAB]">
-                Sin crear un proyecto nuevo en Render por cada cliente: das de alta una consultora y su espacio queda listo al instante.
+          <div className="mx-auto max-w-5xl px-5 sm:px-6 py-20 sm:py-24">
+            <div className="max-w-xl">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#0052CC] dark:text-[#579DFF]">
+                Cómo funciona
               </p>
+              <h2 className="mt-2 text-2xl sm:text-3xl font-semibold tracking-tight text-[#172B4D] dark:text-[#F1F5F9] text-balance">
+                Menos fricción para tu equipo, más orden para tu operación.
+              </h2>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
-              <div className="md:col-span-7 rounded-xl border border-[#DFE1E6] dark:border-[#38414A] p-6 space-y-2">
-                <h3 className="text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                  01. Subdominios aislados sin redesplegar servidores
+            <div className="mt-12 grid grid-cols-1 md:grid-cols-3 gap-10">
+              <div className="space-y-3">
+                <span className="font-mono text-xs font-semibold text-[#0052CC] dark:text-[#579DFF]">
+                  01.
+                </span>
+                <h3 className="text-base font-semibold text-[#172B4D] dark:text-[#F1F5F9]">
+                  Un espacio propio por empresa
                 </h3>
-                <p className="text-sm leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB]">
-                  Con una única regla DNS comodín (*.{APP_CONFIG.saasBaseDomain}), la plataforma detecta qué consultora ingresa, carga su lista de clientes finales y aplica sus topes de plan en tiempo real.
+                <p className="text-sm leading-relaxed text-[#5E6C84] dark:text-[#9FADBC]">
+                  Cada consultora trabaja en su portal privado con sus sedes, clientes, horarios y responsables totalmente independientes.
                 </p>
               </div>
 
-              <div className="md:col-span-5 rounded-xl border border-[#DFE1E6] dark:border-[#38414A] p-6 space-y-2">
-                <h3 className="text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                  02. Privacidad y cifrado AES-256-GCM
+              <div className="space-y-3">
+                <span className="font-mono text-xs font-semibold text-[#0052CC] dark:text-[#579DFF]">
+                  02.
+                </span>
+                <h3 className="text-base font-semibold text-[#172B4D] dark:text-[#F1F5F9]">
+                  Marcación rápida y respetuosa
                 </h3>
-                <p className="text-sm leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB]">
-                  DNI, correos y teléfonos se cifran en servidor y se muestran enmascarados por defecto. Cada revelado queda auditado conforme a la Ley N° 29733.
+                <p className="text-sm leading-relaxed text-[#5E6C84] dark:text-[#9FADBC]">
+                  Cada persona marca entrada y salida en segundos desde su celular o laptop, con desbloqueo del dispositivo y sin seguimiento GPS invasivo.
                 </p>
               </div>
 
-              <div className="md:col-span-5 rounded-xl border border-[#DFE1E6] dark:border-[#38414A] p-6 space-y-2">
-                <h3 className="text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                  03. Segregación de aprobaciones
+              <div className="space-y-3">
+                <span className="font-mono text-xs font-semibold text-[#0052CC] dark:text-[#579DFF]">
+                  03.
+                </span>
+                <h3 className="text-base font-semibold text-[#172B4D] dark:text-[#F1F5F9]">
+                  Reportes listos sin planillas
                 </h3>
-                <p className="text-sm leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB]">
-                  Los líderes técnicos no pueden aprobar sus propios ajustes; requieren a otro líder o al Gerente de Servicio. RR.HH. solo se aprueba por el administrador maestro.
-                </p>
-              </div>
-
-              <div className="md:col-span-7 rounded-xl border border-[#DFE1E6] dark:border-[#38414A] p-6 space-y-2">
-                <h3 className="text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                  04. Alta masiva por Excel y verificación adaptable
-                </h3>
-                <p className="text-sm leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB]">
-                  Importa la nómina completa en segundos, activa a cada consultor con OTP corporativo en su primer ingreso y permite marcación con huella o desbloqueo del dispositivo sin instalar apps nativas.
+                <p className="text-sm leading-relaxed text-[#5E6C84] dark:text-[#9FADBC]">
+                  Los líderes aprueban solicitudes en un clic y Recursos Humanos exporta el consolidado mensual en Excel listo para facturar.
                 </p>
               </div>
             </div>
           </div>
         </section>
 
-        {/* Interactive Cost & Plan Simulator */}
-        <section id="simulador" className="mx-auto max-w-6xl px-5 py-16 space-y-8">
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-            <div className="max-w-2xl">
-              <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] text-balance">
-                Simulador de plan y costo mensual
-              </h2>
-              <p className="mt-2 text-sm text-[#5E6C84] dark:text-[#8C9BAB]">
-                Ajusta cuántos consultores y clientes finales tienes. El cálculo muestra USD y soles (PEN) con IGV (18%) ya incluido.
-              </p>
-            </div>
-
-            <div className="inline-flex items-center gap-1 rounded-lg bg-[#EBECF0] dark:bg-[#22272B] p-1 border border-[#DFE1E6] dark:border-[#38414A] self-start sm:self-auto">
-              <button
-                type="button"
-                onClick={() => setSimCycle('mensual')}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium transition whitespace-nowrap shrink-0 ${
-                  simCycle === 'mensual'
-                    ? 'bg-[#FFFFFF] dark:bg-[#1D2125] text-[#0052CC] dark:text-[#579DFF]'
-                    : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]'
-                }`}
-              >
-                Mensual
-              </button>
-              <button
-                type="button"
-                onClick={() => setSimCycle('anual')}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium transition whitespace-nowrap shrink-0 ${
-                  simCycle === 'anual'
-                    ? 'bg-[#FFFFFF] dark:bg-[#1D2125] text-[#0052CC] dark:text-[#579DFF]'
-                    : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]'
-                }`}
-              >
-                Anual (-20%)
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-            {/* Controls */}
-            <div className="lg:col-span-7 rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 space-y-6">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3 text-sm">
-                  <label htmlFor="sim-consultants" className="font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                    Consultores activos (sin RR.HH. / Gerente)
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={1000}
-                    aria-label="Cantidad exacta de consultores activos"
-                    value={consultantsDraft}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setConsultantsDraft(raw);
-                      const parsed = Number(raw);
-                      if (raw !== '' && Number.isFinite(parsed) && parsed >= 1) {
-                        setSimConsultants(Math.min(1000, Math.round(parsed)));
-                      }
-                    }}
-                    onBlur={() => setConsultantsDraft(String(simConsultants))}
-                    className="w-20 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-2.5 py-1 text-right font-mono text-base font-semibold tabular-nums text-[#0052CC] dark:text-[#579DFF]"
-                  />
-                </div>
-                <input
-                  id="sim-consultants"
-                  type="range"
-                  min={0}
-                  max={CONSULTANT_SCALE.length - 1}
-                  step={1}
-                  value={consultantSliderIndex}
-                  onChange={(e) => updateConsultants(CONSULTANT_SCALE[Number(e.target.value)])}
-                  className="w-full accent-[#0052CC] cursor-pointer"
-                />
-                <div className="relative h-5 text-[11px] font-mono text-[#5E6C84] dark:text-[#8C9BAB]">
-                  {CONSULTANT_TICKS.map((tick) => {
-                    const isActive = simConsultants === tick.value;
-                    return (
-                      <button
-                        key={tick.value}
-                        type="button"
-                        onClick={() => updateConsultants(tick.value)}
-                        className={`absolute top-0 hover:text-[#0052CC] dark:hover:text-[#579DFF] transition ${tick.posClass} ${
-                          isActive ? 'font-semibold text-[#0052CC] dark:text-[#579DFF]' : ''
-                        }`}
-                      >
-                        {tick.label}
-                      </button>
-                    );
-                  })}
-                </div>
+        {/* SECTION 3: Unified Pricing — Calm interactive estimator + expandable full comparison */}
+        <section id="planes" className="border-t border-[#E4E6EB] dark:border-[#2C333A]">
+          <div className="mx-auto max-w-5xl px-5 sm:px-6 py-20 sm:py-24 space-y-10">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-6">
+              <div className="max-w-lg space-y-2">
+                <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#0052CC] dark:text-[#579DFF]">
+                  Planes transparentes
+                </p>
+                <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#172B4D] dark:text-[#F1F5F9]">
+                  Paga solo por el tamaño de tu equipo.
+                </h2>
+                <p className="text-sm text-[#5E6C84] dark:text-[#9FADBC]">
+                  Todos los precios incluyen IGV. Comienza gratis por 30 días y escala cuando lo necesites.
+                </p>
               </div>
 
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3 text-sm">
-                  <label htmlFor="sim-clients" className="font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                    Clientes finales atendidos
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={100}
-                    aria-label="Cantidad exacta de clientes finales atendidos"
-                    value={clientsDraft}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setClientsDraft(raw);
-                      const parsed = Number(raw);
-                      if (raw !== '' && Number.isFinite(parsed) && parsed >= 1) {
-                        setSimClients(Math.min(100, Math.round(parsed)));
-                      }
-                    }}
-                    onBlur={() => setClientsDraft(String(simClients))}
-                    className="w-20 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-2.5 py-1 text-right font-mono text-base font-semibold tabular-nums text-[#0052CC] dark:text-[#579DFF]"
-                  />
-                </div>
-                <input
-                  id="sim-clients"
-                  type="range"
-                  min={CLIENT_SLIDER_MIN}
-                  max={CLIENT_SLIDER_MAX}
-                  step={1}
-                  value={Math.min(CLIENT_SLIDER_MAX, simClients)}
-                  onChange={(e) => updateClients(Number(e.target.value))}
-                  className="w-full accent-[#0052CC] cursor-pointer"
-                />
-                <div className="relative h-5 text-[11px] font-mono text-[#5E6C84] dark:text-[#8C9BAB]">
-                  {CLIENT_TICKS.map((tick, idx) => {
-                    const isLast = idx === CLIENT_TICKS.length - 1;
-                    const isActive = isLast ? simClients >= tick.value : simClients === tick.value;
-                    return (
-                      <button
-                        key={tick.value}
-                        type="button"
-                        onClick={() => updateClients(tick.value)}
-                        className={`absolute top-0 whitespace-nowrap hover:text-[#0052CC] dark:hover:text-[#579DFF] transition ${tick.posClass} ${
-                          isActive ? 'font-semibold text-[#0052CC] dark:text-[#579DFF]' : ''
-                        }`}
-                      >
-                        {tick.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="pt-4 border-t border-[#DFE1E6] dark:border-[#38414A] flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <label htmlFor="sim-rate" className="block text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
-                    Tipo de cambio referencial (PEN por $1 USD)
-                  </label>
-                  <p className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
-                    Ref. actual: S/ {DEFAULT_USD_TO_PEN.toFixed(2)}
-                  </p>
-                </div>
-                <input
-                  id="sim-rate"
-                  type="number"
-                  step="0.01"
-                  min="2"
-                  max="6"
-                  value={simRate}
-                  onChange={(e) => setSimRate(Math.max(2, Number(e.target.value) || DEFAULT_USD_TO_PEN))}
-                  className="w-28 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-sm font-mono tabular-nums text-right text-[#172B4D] dark:text-[#B6C2CF]"
-                />
+              <div className="inline-flex rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] p-1 self-start sm:self-auto shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setBillingCycle('mensual')}
+                  className={`rounded-lg px-4 py-2 text-xs font-medium transition whitespace-nowrap ${
+                    billingCycle === 'mensual'
+                      ? 'bg-[#0052CC] dark:bg-[#579DFF] text-white dark:text-[#1D2125]'
+                      : 'text-[#5E6C84] dark:text-[#9FADBC]'
+                  }`}
+                >
+                  Mensual
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBillingCycle('anual')}
+                  className={`rounded-lg px-4 py-2 text-xs font-medium transition whitespace-nowrap ${
+                    billingCycle === 'anual'
+                      ? 'bg-[#0052CC] dark:bg-[#579DFF] text-white dark:text-[#1D2125]'
+                      : 'text-[#5E6C84] dark:text-[#9FADBC]'
+                  }`}
+                >
+                  Anual · -20%
+                </button>
               </div>
             </div>
 
-            {/* Recommendation Result */}
-            <div className="lg:col-span-5 rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#0052CC] dark:border-[#579DFF] p-6 flex flex-col justify-between gap-6">
-              <div className="space-y-4">
-                <div>
-                  <p className="text-xs font-medium text-[#0052CC] dark:text-[#579DFF]">
-                    Plan recomendado para tu operación
-                  </p>
-                  <h3 className="mt-1 text-2xl font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF]">
-                    {recSpec.label}
-                  </h3>
-                </div>
-
-                <div className="pb-4 border-b border-[#DFE1E6] dark:border-[#38414A]">
-                  <div className="flex items-baseline gap-2">
-                    <span className="font-mono text-4xl font-semibold tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
-                      {formatUsd(recMonthlyUsd)}
-                    </span>
-                    <span className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-                      {recommendedPlan === 'freemium' ? 'USD · 30 días' : 'USD / mes · IGV incl.'}
-                    </span>
-                  </div>
-                  <p className="mt-1 font-mono text-xs tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
-                    {recommendedPlan === 'freemium'
-                      ? 'S/ 0 · Prueba real sin tarjeta'
-                      : simCycle === 'anual'
-                        ? `~${formatPenFromUsd(recMonthlyUsd, simRate)}/mes · Facturado ${formatUsd(recTotalUsd)}/año`
-                        : `~${formatPenFromUsd(recMonthlyUsd, simRate)}/mes referencial`}
-                  </p>
-                </div>
-
-                <div className="space-y-2 text-xs text-[#172B4D] dark:text-[#B6C2CF]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#5E6C84] dark:text-[#8C9BAB]">Costo aprox. por consultor</span>
-                    <span className="font-mono tabular-nums font-medium text-[#0052CC] dark:text-[#579DFF]">
-                      {recommendedPlan === 'freemium'
-                        ? '$0 (S/ 0)'
-                        : `${formatUsdExact(recUnitUsd)} (~${formatPenExactFromUsd(recUnitUsd, simRate)})`}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#5E6C84] dark:text-[#8C9BAB]">Cupo de consultores</span>
-                    <span className="font-mono tabular-nums">
-                      {recommendedPlan === 'corporativo'
-                        ? `${simConsultants} (250 base + ${simConsultants - 250} extra)`
-                        : `Hasta ${recSpec.maxConsultants}`}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#5E6C84] dark:text-[#8C9BAB]">Clientes finales</span>
-                    <span className="font-mono tabular-nums">
-                      {formatClientsQuota(recSpec.maxClients)}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[#5E6C84] dark:text-[#8C9BAB]">Usuarios RR.HH. / Gerente incl.</span>
-                    <span className="font-mono tabular-nums">
-                      {recSpec.maxHrUsers} RR.HH. · {recSpec.maxManagers} {recSpec.maxManagers === 1 ? 'Ger.' : 'Gerentes'}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={handleApplySimulatorToForm}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2.5 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition min-h-[42px]"
-              >
-                Solicitar este plan
-                <ArrowRight className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        </section>
-
-        {/* 5-Tier Pricing Overview */}
-        <section
-          id="planes"
-          className="border-y border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B]"
-        >
-          <div className="mx-auto max-w-6xl px-5 py-16 space-y-8">
-            <div>
-              <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] text-balance">
-                Planes transparentes en USD y soles
-              </h2>
-              <p className="mt-2 text-sm text-[#5E6C84] dark:text-[#8C9BAB]">
-                Todos los precios ya incluyen IGV (18%). Puedes iniciar en Freemium 30 días y escalar cuando tu equipo crezca.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4 items-stretch">
-              {SAAS_PLAN_ORDER.map((planId) => {
-                const p = SAAS_PLANS[planId];
-                const isCorp = planId === 'corporativo';
-                const monthly = planEffectiveMonthlyUsd(planId, simCycle, isCorp ? 500 : undefined);
-                const unit = costPerConsultantUsd(planId, simCycle, isCorp ? 500 : undefined);
-                const activeRec = planId === recommendedPlan;
-
-                return (
-                  <div
-                    key={planId}
-                    className={`rounded-xl border p-5 flex flex-col justify-between gap-4 ${
-                      activeRec
-                        ? 'border-[#0052CC] dark:border-[#579DFF] bg-[#F4F5F7]/50 dark:bg-[#1D2125]/50'
-                        : 'border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B]'
-                    }`}
-                  >
-                    <div className="space-y-3">
-                      <div>
-                        <p className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">{p.audience}</p>
-                        <h3 className="mt-0.5 text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                          {p.label}
-                        </h3>
-                      </div>
-                      <div className="pb-3 border-b border-[#DFE1E6] dark:border-[#38414A]">
-                        <div className="font-mono text-2xl font-semibold tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
-                          {planId === 'freemium'
-                            ? '$0'
-                            : isCorp
-                              ? '$449+'
-                              : formatUsd(monthly)}
-                        </div>
-                        <p className="font-mono text-[11px] tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
-                          {planId === 'freemium'
-                            ? '30 días gratis'
-                            : isCorp
-                              ? '+$1.50 / cons. extra'
-                              : `~${formatPenFromUsd(monthly, simRate)} / mes`}
-                        </p>
-                        {planId !== 'freemium' && (
-                          <p className="mt-1 font-mono text-[11px] tabular-nums text-[#0052CC] dark:text-[#579DFF]">
-                            ~{formatUsdExact(unit)}/cons.
-                          </p>
-                        )}
-                      </div>
-                      <ul className="space-y-1.5 text-xs text-[#172B4D] dark:text-[#B6C2CF]">
-                        <li className="flex items-start gap-1.5">
-                          <Check className="h-3.5 w-3.5 text-[#00875A] dark:text-[#4BCE97] shrink-0 mt-0.5" />
-                          <span>{isCorp ? '251 a 500+ cons.' : `Hasta ${p.maxConsultants} cons.`}</span>
-                        </li>
-                        <li className="flex items-start gap-1.5">
-                          <Check className="h-3.5 w-3.5 text-[#00875A] dark:text-[#4BCE97] shrink-0 mt-0.5" />
-                          <span>
-                            {isUnlimitedClients(p.maxClients)
-                              ? 'Clientes ilimitados'
-                              : `${p.maxClients} ${p.maxClients === 1 ? 'cliente' : 'clientes'}`}
-                          </span>
-                        </li>
-                        <li className="flex items-start gap-1.5">
-                          <Check className="h-3.5 w-3.5 text-[#00875A] dark:text-[#4BCE97] shrink-0 mt-0.5" />
-                          <span>{p.maxHrUsers} RR.HH. · {p.maxManagers} {p.maxManagers === 1 ? 'Ger.' : 'Gerentes'}</span>
-                        </li>
-                      </ul>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLeadPlan(planId);
-                        setSubmittedLead(null);
-                        document.getElementById('solicitar')?.scrollIntoView({ behavior: 'smooth' });
-                      }}
-                      className="w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition"
+            {/* Single Focused Estimator Card */}
+            <div className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] p-6 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
+              <div className="lg:col-span-7 space-y-7">
+                <div className="space-y-3">
+                  <div className="flex items-baseline justify-between gap-4">
+                    <label
+                      htmlFor="kaypi-sim-consultants"
+                      className="text-sm font-medium text-[#172B4D] dark:text-[#E2E8F0]"
                     >
-                      Elegir {p.label.split(' ')[0]}
-                    </button>
+                      Personas en tu equipo
+                    </label>
+                    <span className="font-mono text-2xl font-bold tabular-nums text-[#0052CC] dark:text-[#579DFF]">
+                      {simConsultants}
+                    </span>
                   </div>
-                );
-              })}
+                  <input
+                    id="kaypi-sim-consultants"
+                    type="range"
+                    min={0}
+                    max={CONSULTANT_SCALE.length - 1}
+                    step={1}
+                    value={consultantSliderIndex}
+                    onChange={(e) => {
+                      const idx = Number(e.target.value);
+                      const next = CONSULTANT_SCALE[idx] ?? 5;
+                      setSimConsultants(next);
+                      setLeadPlan(recommendPlanForUsage(next, simClients));
+                    }}
+                    className="w-full accent-[#0052CC] dark:accent-[#579DFF] cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[11px] font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
+                    <span>5</span>
+                    <span>30</span>
+                    <span>100</span>
+                    <span>250</span>
+                    <span>600</span>
+                  </div>
+                </div>
+
+                <div className="space-y-3">
+                  <div className="flex items-baseline justify-between gap-4">
+                    <label
+                      htmlFor="kaypi-sim-clients"
+                      className="text-sm font-medium text-[#172B4D] dark:text-[#E2E8F0]"
+                    >
+                      Clientes donde asignan personal
+                    </label>
+                    <span className="font-mono text-2xl font-bold tabular-nums text-[#0052CC] dark:text-[#579DFF]">
+                      {simClients >= CLIENT_SLIDER_MAX ? '20+' : simClients}
+                    </span>
+                  </div>
+                  <input
+                    id="kaypi-sim-clients"
+                    type="range"
+                    min={CLIENT_SLIDER_MIN}
+                    max={CLIENT_SLIDER_MAX}
+                    step={1}
+                    value={Math.min(CLIENT_SLIDER_MAX, simClients)}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setSimClients(next);
+                      setLeadPlan(recommendPlanForUsage(simConsultants, next));
+                    }}
+                    className="w-full accent-[#0052CC] dark:accent-[#579DFF] cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[11px] font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
+                    <span>1 cliente</span>
+                    <span>10 clientes</span>
+                    <span>Ilimitados</span>
+                  </div>
+                </div>
+
+                <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+                  Administradores y RR.HH. no consumen cupo de colaboradores. Referencia TC S/ {effectiveRate.toFixed(2)}.
+                </p>
+              </div>
+
+              <div className="lg:col-span-5 rounded-xl bg-[#F7F8FA] dark:bg-[#1D2125] border border-[#E4E6EB] dark:border-[#38414A] p-6 space-y-5">
+                <div>
+                  <p className="text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
+                    Plan recomendado
+                  </p>
+                  <h3 className="mt-1 text-xl font-bold text-[#172B4D] dark:text-[#F1F5F9]">
+                    {recommendedPlan.label}
+                  </h3>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-baseline gap-2">
+                    <span className="font-mono text-4xl font-bold tabular-nums text-[#172B4D] dark:text-[#F1F5F9]">
+                      {formatUsd(simMonthlyUsd)}
+                    </span>
+                    <span className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">/ mes</span>
+                  </div>
+                  <p className="font-mono text-xs tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
+                    {recommendedPlanId === 'freemium'
+                      ? 'Gratis durante 30 días'
+                      : `Aprox. ${formatPenFromUsd(simMonthlyUsd, effectiveRate)} / mes · ${formatUsdExact(simCostPerUserUsd)} por persona`}
+                  </p>
+                  {billingCycle === 'anual' && simAnnualSavingsUsd > 0 && (
+                    <p className="text-xs font-medium text-[#00875A] dark:text-[#4BCE97] pt-1">
+                      Ahorras {formatUsd(simAnnualSavingsUsd)} al año (total {formatUsd(simBilledUsd)}/año)
+                    </p>
+                  )}
+                </div>
+
+                <ul className="space-y-2 text-xs text-[#172B4D] dark:text-[#B6C2CF] pt-1">
+                  <li className="flex items-center gap-2">
+                    <Check className="h-3.5 w-3.5 text-[#00875A] dark:text-[#4BCE97] shrink-0" />
+                    <span>
+                      {recommendedPlanId === 'corporativo'
+                        ? `Hasta ${Math.max(500, simConsultants)} colaboradores`
+                        : `Hasta ${recommendedPlan.maxConsultants} colaboradores`}
+                    </span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <Check className="h-3.5 w-3.5 text-[#00875A] dark:text-[#4BCE97] shrink-0" />
+                    <span>{formatClientsQuota(recommendedPlan.maxClients)}</span>
+                  </li>
+                  <li className="flex items-center gap-2">
+                    <Check className="h-3.5 w-3.5 text-[#00875A] dark:text-[#4BCE97] shrink-0" />
+                    <span>
+                      {recommendedPlan.maxHrUsers} RR.HH. · {recommendedPlan.maxManagers}{' '}
+                      {recommendedPlan.maxManagers === 1 ? 'Gerente' : 'Gerentes'}
+                    </span>
+                  </li>
+                </ul>
+
+                <button
+                  type="button"
+                  onClick={() => scrollToTrialWithPlan(recommendedPlanId)}
+                  className="w-full rounded-xl bg-[#0052CC] dark:bg-[#579DFF] py-3 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition"
+                >
+                  Comenzar con {recommendedPlan.label.split(' ')[0]}
+                </button>
+              </div>
+            </div>
+
+            {/* Progressive Disclosure: All 5 plans comparison only when user asks */}
+            <div className="space-y-5">
+              <div className="text-center">
+                <button
+                  type="button"
+                  onClick={() => setShowAllPlans((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 text-sm font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline"
+                >
+                  {showAllPlans ? 'Ocultar todos los planes' : 'Comparar los 5 planes disponibles'}
+                  {showAllPlans ? (
+                    <ChevronUp className="h-4 w-4" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+
+              {showAllPlans && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                  {SAAS_PLAN_ORDER.map((planId) => {
+                    const p = SAAS_PLANS[planId];
+                    const isRecommended = planId === recommendedPlanId;
+                    const monthly = planEffectiveMonthlyUsd(planId, billingCycle, p.maxConsultants);
+                    const isCorp = planId === 'corporativo';
+
+                    return (
+                      <div
+                        key={planId}
+                        className={`rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border p-5 flex flex-col justify-between gap-5 ${
+                          isRecommended
+                            ? 'border-[#0052CC] dark:border-[#579DFF]'
+                            : 'border-[#E4E6EB] dark:border-[#38414A]'
+                        }`}
+                      >
+                        <div className="space-y-3">
+                          <h3 className="text-sm font-semibold text-[#172B4D] dark:text-[#F1F5F9]">
+                            {p.label.split(' ')[0]}
+                          </h3>
+                          <div>
+                            <div className="flex items-baseline gap-1">
+                              <span className="font-mono text-2xl font-bold tabular-nums text-[#172B4D] dark:text-[#F1F5F9]">
+                                {formatUsd(monthly)}
+                              </span>
+                              <span className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
+                                /mes
+                              </span>
+                            </div>
+                            <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
+                              {planId === 'freemium'
+                                ? '30 días gratis'
+                                : isCorp
+                                  ? '+$1.50 / extra'
+                                  : `~${formatPenFromUsd(monthly, effectiveRate)}`}
+                            </p>
+                          </div>
+
+                          <ul className="space-y-1.5 text-xs text-[#5E6C84] dark:text-[#9FADBC]">
+                            <li>{isCorp ? '251 a 500+ personas' : `Hasta ${p.maxConsultants} personas`}</li>
+                            <li>
+                              {isUnlimitedClients(p.maxClients)
+                                ? 'Clientes ilimitados'
+                                : `${p.maxClients} ${p.maxClients === 1 ? 'cliente' : 'clientes'}`}
+                            </li>
+                            <li>
+                              {p.maxHrUsers} RR.HH. · {p.maxManagers}{' '}
+                              {p.maxManagers === 1 ? 'Ger.' : 'Gerentes'}
+                            </li>
+                          </ul>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => scrollToTrialWithPlan(planId)}
+                          className={`w-full rounded-lg py-2 text-xs font-medium transition ${
+                            isRecommended
+                              ? 'bg-[#0052CC] dark:bg-[#579DFF] text-white dark:text-[#1D2125]'
+                              : 'border border-[#DFE1E6] dark:border-[#38414A] text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#F7F8FA] dark:hover:bg-[#2C333A]'
+                          }`}
+                        >
+                          Elegir
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </section>
 
-        {/* Lead Capture Form */}
-        <section id="solicitar" className="mx-auto max-w-6xl px-5 py-16">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-10">
-            <div className="lg:col-span-5 space-y-4">
-              <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] text-balance">
-                Solicita tu subdominio y prueba de 30 días.
-              </h2>
-              <p className="text-sm leading-relaxed text-[#5E6C84] dark:text-[#8C9BAB]">
-                Tu solicitud llega directamente al Backoffice de PulseCheck. Verificamos el subdominio solicitado y habilitamos tu acceso de Gerente de Servicio y RR.HH. sin despliegues adicionales.
+        {/* SECTION 4: Calm Trial Request Form */}
+        <section
+          id="solicitar"
+          className="border-t border-[#E4E6EB] dark:border-[#2C333A] bg-[#FFFFFF] dark:bg-[#22272B]"
+        >
+          <div className="mx-auto max-w-3xl px-5 sm:px-6 py-20 sm:py-24">
+            <div className="text-center max-w-lg mx-auto space-y-2 mb-10">
+              <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#0052CC] dark:text-[#579DFF]">
+                Comienza hoy
               </p>
-              <div className="pt-2 space-y-2 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-                <p>· Prueba Freemium de 30 días con 15 consultores y 1 cliente final</p>
-                <p>· Pagos locales por transferencia bancaria, Yape/Plin o tarjeta</p>
-                <p>· Evidencia de pago gestionada directamente en Backoffice</p>
-              </div>
+              <h2 className="text-2xl sm:text-3xl font-semibold tracking-tight text-[#172B4D] dark:text-[#F1F5F9]">
+                Solicita tu espacio de prueba por 30 días.
+              </h2>
+              <p className="text-sm text-[#5E6C84] dark:text-[#9FADBC]">
+                Activamos el portal de tu consultora y te enviamos tus credenciales de acceso.
+              </p>
             </div>
 
-            <div className="lg:col-span-7 rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 sm:p-8">
+            <div className="rounded-2xl bg-[#F7F8FA] dark:bg-[#1D2125] border border-[#E4E6EB] dark:border-[#38414A] p-6 sm:p-8">
               {submittedLead ? (
-                <div className="space-y-4 py-4">
-                  <CheckCircle2 className="h-7 w-7 text-[#00875A] dark:text-[#4BCE97]" />
-                  <h3 className="text-lg font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                    Solicitud registrada para {submittedLead.companyName}
+                <div className="text-center space-y-4 py-6 max-w-md mx-auto">
+                  <CheckCircle2 className="h-9 w-9 text-[#00875A] dark:text-[#4BCE97] mx-auto" />
+                  <h3 className="text-lg font-semibold text-[#172B4D] dark:text-[#F1F5F9]">
+                    Solicitud recibida para {submittedLead.companyName}
                   </h3>
-                  <p className="text-sm text-[#5E6C84] dark:text-[#8C9BAB]">
-                    Reservamos el interés por <span className="font-mono text-[#0052CC] dark:text-[#579DFF]">{submittedLead.requestedSlug}.{APP_CONFIG.saasBaseDomain}</span> (plan {SAAS_PLANS[submittedLead.recommendedPlan].label}). Ya puedes revisarla en la pestaña <strong>Solicitudes</strong> del Backoffice SaaS.
+                  <p className="text-sm text-[#5E6C84] dark:text-[#9FADBC] leading-relaxed">
+                    Reservamos{' '}
+                    <span className="font-mono text-[#0052CC] dark:text-[#579DFF]">
+                      {tenantSubdomainUrl(submittedLead.requestedSlug)}
+                    </span>{' '}
+                    en el plan {SAAS_PLANS[submittedLead.recommendedPlan].label}. Pronto te contactaremos a{' '}
+                    <span className="font-medium text-[#172B4D] dark:text-[#E2E8F0]">
+                      {submittedLead.contactEmail}
+                    </span>
+                    .
                   </p>
-                  <div className="flex flex-wrap items-center gap-3 pt-2">
+                  <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
                     <button
                       type="button"
                       onClick={() => setSubmittedLead(null)}
-                      className="rounded-md border border-[#DFE1E6] dark:border-[#38414A] px-4 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
+                      className="rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-4 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]"
                     >
                       Enviar otra solicitud
                     </button>
                     <button
                       type="button"
                       onClick={() => onOpenLogin()}
-                      className="rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2 text-xs font-semibold text-white dark:text-[#1D2125]"
+                      className="rounded-lg bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2 text-xs font-semibold text-white dark:text-[#1D2125]"
                     >
                       Ir a iniciar sesión
                     </button>
                   </div>
                 </div>
               ) : (
-                <form onSubmit={handleLeadSubmit} className="space-y-4">
+                <form onSubmit={handleLeadSubmit} className="space-y-5">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                        Nombre de la consultora *
+                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] mb-1.5">
+                        Nombre de tu empresa *
                       </label>
                       <input
                         type="text"
                         required
                         value={companyName}
                         onChange={(e) => setCompanyName(e.target.value)}
-                        placeholder="Ej: Andina Tech Consulting"
-                        className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs text-[#172B4D] dark:text-[#B6C2CF]"
+                        placeholder="Ej: Andina Consulting"
+                        className="w-full rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#E2E8F0] min-h-[44px]"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                        Subdominio deseado *
+                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] mb-1.5">
+                        Dirección deseada *
                       </label>
                       <input
                         type="text"
                         value={slugInput}
                         onChange={(e) => setSlugInput(e.target.value)}
                         placeholder="ej: andina"
-                        className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs font-mono text-[#172B4D] dark:text-[#B6C2CF]"
+                        className="w-full rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3.5 py-2.5 text-sm font-mono text-[#172B4D] dark:text-[#E2E8F0] min-h-[44px]"
                       />
                       {cleanLeadSlug && (
                         <p
@@ -1114,27 +947,28 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
                               : 'text-[#00875A] dark:text-[#4BCE97]'
                           }`}
                         >
-                          {cleanLeadSlug}.{APP_CONFIG.saasBaseDomain} · {slugTaken ? 'Ya está registrado' : 'Disponible'}
+                          {cleanLeadSlug}.{APP_CONFIG.saasBaseDomain} ·{' '}
+                          {slugTaken ? 'No disponible' : 'Disponible'}
                         </p>
                       )}
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                        Nombre de contacto *
+                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] mb-1.5">
+                        Tu nombre *
                       </label>
                       <input
                         type="text"
                         required
                         value={contactName}
                         onChange={(e) => setContactName(e.target.value)}
-                        placeholder="Gerente de Servicio o RR.HH."
-                        className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs text-[#172B4D] dark:text-[#B6C2CF]"
+                        placeholder="Nombre y apellido"
+                        className="w-full rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#E2E8F0] min-h-[44px]"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
+                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] mb-1.5">
                         Correo corporativo *
                       </label>
                       <input
@@ -1142,32 +976,32 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
                         required
                         value={contactEmail}
                         onChange={(e) => setContactEmail(e.target.value)}
-                        placeholder="gerente@tuconsultora.pe"
-                        className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs font-mono text-[#172B4D] dark:text-[#B6C2CF]"
+                        placeholder="nombre@tuempresa.pe"
+                        className="w-full rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#E2E8F0] min-h-[44px]"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                        Teléfono / WhatsApp
+                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] mb-1.5">
+                        WhatsApp o teléfono
                       </label>
                       <input
                         type="text"
                         value={contactPhone}
                         onChange={(e) => setContactPhone(e.target.value)}
                         placeholder="999 888 777"
-                        className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs font-mono text-[#172B4D] dark:text-[#B6C2CF]"
+                        className="w-full rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3.5 py-2.5 text-sm font-mono text-[#172B4D] dark:text-[#E2E8F0] min-h-[44px]"
                       />
                     </div>
 
                     <div>
-                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
+                      <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] mb-1.5">
                         Plan de interés
                       </label>
                       <select
                         value={leadPlan}
                         onChange={(e) => setLeadPlan(e.target.value as SaasPlan)}
-                        className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs text-[#172B4D] dark:text-[#B6C2CF]"
+                        className="w-full rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#E2E8F0] min-h-[44px]"
                       >
                         {SAAS_PLAN_ORDER.map((id) => (
                           <option key={id} value={id}>
@@ -1179,15 +1013,15 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                      Comentarios o clientes principales (opcional)
+                    <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] mb-1.5">
+                      Notas adicionales (opcional)
                     </label>
                     <input
                       type="text"
                       value={leadNotes}
                       onChange={(e) => setLeadNotes(e.target.value)}
-                      placeholder="Ej: Operamos con 2 bancos en Lima, queremos probar primero con 15 consultores"
-                      className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs text-[#172B4D] dark:text-[#B6C2CF]"
+                      placeholder="Ej: Queremos empezar con 15 personas en Lima"
+                      className="w-full rounded-xl border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B] px-3.5 py-2.5 text-sm text-[#172B4D] dark:text-[#E2E8F0] min-h-[44px]"
                     />
                   </div>
 
@@ -1195,16 +1029,16 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
                     <p className="text-xs text-[#DE350B] dark:text-[#F87168]">{formError}</p>
                   )}
 
-                  <div className="flex items-center justify-between gap-4 pt-2">
-                    <span className="text-[11px] font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
-                      Estimado del simulador: {simConsultants} consultores · {simClients}{' '}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2">
+                    <span className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+                      Referencia: {simConsultants} personas · {simClients}{' '}
                       {simClients === 1 ? 'cliente' : 'clientes'}
                     </span>
                     <button
                       type="submit"
-                      className="rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-5 py-2.5 text-xs font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition whitespace-nowrap shrink-0 min-h-[40px]"
+                      className="rounded-xl bg-[#0052CC] dark:bg-[#579DFF] px-6 py-3 text-sm font-semibold text-white dark:text-[#1D2125] hover:opacity-95 transition whitespace-nowrap"
                     >
-                      Solicitar prueba 30 días
+                      Solicitar prueba gratuita
                     </button>
                   </div>
                 </form>
@@ -1215,18 +1049,24 @@ export const PublicLandingView: React.FC<PublicLandingViewProps> = ({
       </main>
 
       {/* Quiet Footer */}
-      <footer className="border-t border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#22272B]">
-        <div className="mx-auto max-w-6xl px-5 py-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-          <span>{APP_CONFIG.appName} · Control de asistencia multi-consultora · Ley N° 29733 (Perú)</span>
-          <div className="flex items-center gap-4">
-            <a href="#simulador" className="hover:underline">Simulador</a>
-            <a href="#planes" className="hover:underline">Planes</a>
+      <footer className="border-t border-[#E4E6EB] dark:border-[#2C333A] bg-[#F7F8FA] dark:bg-[#1D2125]">
+        <div className="mx-auto max-w-5xl px-5 sm:px-6 py-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+          <span>
+            {APP_CONFIG.appName} — Tu equipo, siempre presente · Ley N° 29733 (Perú)
+          </span>
+          <div className="flex items-center gap-5">
+            <a href="#como-funciona" className="hover:text-[#172B4D] dark:hover:text-[#E2E8F0] transition">
+              Cómo funciona
+            </a>
+            <a href="#planes" className="hover:text-[#172B4D] dark:hover:text-[#E2E8F0] transition">
+              Planes
+            </a>
             <button
               type="button"
               onClick={() => onOpenLogin()}
-              className="hover:underline text-[#172B4D] dark:text-[#B6C2CF] font-medium"
+              className="font-medium text-[#172B4D] dark:text-[#E2E8F0] hover:underline"
             >
-              Acceso clientes / Backoffice
+              Ingresar
             </button>
           </div>
         </div>

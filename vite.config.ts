@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'PulseCheck',
-          short_name: 'PulseCheck',
-          description: 'Gestión inteligente de asistencia para consultoras con biometría local simulada (Passkeys) y cumplimiento Ley N° 29733.',
+          name: 'Kaypi',
+          short_name: 'Kaypi',
+          description: 'Kaypi — Tu equipo, siempre presente. Gestión de asistencia y talento para consultoras.',
           theme_color: '#0052CC',
           background_color: '#F4F5F7',
           display: 'standalone',
@@ -85,8 +85,10 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
-          type: 'module',
+          // Disabled in dev mode because Vite 8 throws SendBeforeConnectError when
+          // vite-plugin-pwa's registerDevSW calls import.meta.hot.send before HMR connects.
+          // Full PWA manifest + Workbox SW remain enabled in production builds (`npm run build`).
+          enabled: false,
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like

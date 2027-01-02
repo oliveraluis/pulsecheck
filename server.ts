@@ -15,18 +15,33 @@ const isProduction = process.env.NODE_ENV === 'production';
 const APP_ENV = (process.env.VITE_APP_ENV || 'development').trim();
 const NORMALIZED_APP_ENV = APP_ENV.toLowerCase();
 const IS_DEV_APP_ENV = NORMALIZED_APP_ENV === 'development' || NORMALIZED_APP_ENV === 'dev';
-const APP_NAME = (process.env.VITE_APP_NAME || 'PulseCheck').trim();
+const rawServerAppName = (process.env.VITE_APP_NAME || 'Kaypi').trim();
+const APP_NAME = rawServerAppName.toLowerCase() === 'pulsecheck' ? 'Kaypi' : rawServerAppName;
 const TENANT_NAME = (process.env.VITE_TENANT_NAME || 'IDM Technology').trim();
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-helium').trim();
 const RESEND_API_KEY = (process.env.RESEND_API_KEY || '').trim();
-const OTP_FROM_EMAIL = (process.env.OTP_FROM_EMAIL || 'PulseCheck <onboarding@resend.dev>').trim();
-const PLATFORM_OWNER_EMAIL = (
+const rawOtpFromEmail = (process.env.OTP_FROM_EMAIL || 'Kaypi <onboarding@resend.dev>').trim();
+const OTP_FROM_EMAIL = rawOtpFromEmail.replace(/^PulseCheck\b/i, 'Kaypi');
+const rawOwnerEmail = (
   process.env.PLATFORM_OWNER_EMAIL ||
   process.env.VITE_PLATFORM_OWNER_EMAIL ||
-  'owner@pulsecheck.pe'
+  'owner@kaypi.pe'
 )
   .trim()
   .toLowerCase();
+const PLATFORM_OWNER_EMAIL =
+  rawOwnerEmail === 'owner@pulsecheck.pe' ? 'owner@kaypi.pe' : rawOwnerEmail;
+const SERVER_ADMIN_EMAILS = (
+  process.env.ADMIN_EMAILS ||
+  process.env.VITE_ADMIN_EMAILS ||
+  'antoliveravasquez11@gmail.com'
+)
+  .split(',')
+  .map((item) => item.trim().toLowerCase())
+  .filter(Boolean);
+const PLATFORM_OWNER_ALLOWED_EMAILS = Array.from(
+  new Set([PLATFORM_OWNER_EMAIL, ...SERVER_ADMIN_EMAILS])
+);
 const PLATFORM_OWNER_BACKUP_EMAIL = (process.env.PLATFORM_OWNER_BACKUP_EMAIL || '')
   .trim()
   .toLowerCase();
@@ -101,6 +116,12 @@ function verifyScryptRecord(candidate: string, record: ScryptKeyRecord | null): 
   }
 }
 
+function isAuthorizedPrimaryOwnerEmail(email: string): boolean {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return false;
+  return PLATFORM_OWNER_ALLOWED_EMAILS.some((allowed) => timingSafeTextEqual(clean, allowed));
+}
+
 function verifyOwnerCredentials(
   email: string,
   candidateKey: string
@@ -111,7 +132,7 @@ function verifyOwnerCredentials(
   const primaryRecord = ENV_OWNER_KEY_RECORD || claimedOwnerKeyRecord;
   const backupRecord = ENV_OWNER_BACKUP_KEY_RECORD || claimedOwnerBackupKeyRecord;
 
-  const isPrimaryEmail = timingSafeTextEqual(cleanEmail, PLATFORM_OWNER_EMAIL);
+  const isPrimaryEmail = isAuthorizedPrimaryOwnerEmail(cleanEmail);
   const isBackupEmail =
     Boolean(PLATFORM_OWNER_BACKUP_EMAIL) && timingSafeTextEqual(cleanEmail, PLATFORM_OWNER_BACKUP_EMAIL);
 
@@ -124,10 +145,10 @@ function verifyOwnerCredentials(
   }
   // Primary account accepts primary key; if no separate backup email is set, also allows emergency backup key
   if (isPrimaryEmail && primaryKeyOk) {
-    return { matched: true, accountType: 'primary', resolvedEmail: PLATFORM_OWNER_EMAIL };
+    return { matched: true, accountType: 'primary', resolvedEmail: cleanEmail };
   }
   if (isPrimaryEmail && !PLATFORM_OWNER_BACKUP_EMAIL && backupKeyOk) {
-    return { matched: true, accountType: 'backup', resolvedEmail: PLATFORM_OWNER_EMAIL };
+    return { matched: true, accountType: 'backup', resolvedEmail: cleanEmail };
   }
   return { matched: false };
 }
@@ -183,11 +204,11 @@ const MAX_TENANT_DIR_ENTRIES = 500;
 const RESOLVE_WINDOW_MS = 60_000;
 const RESOLVE_MAX_PER_WINDOW = 40;
 
-interface ServerAccessIndexEntry {
+interface ServerAccessMembership {
   tenantId: string;
   tenantSlug: string;
   tenantName: string;
-  role: 'master' | 'rrhh' | 'lider_pm' | 'employee';
+  role: 'master' | 'rrhh' | 'lider_pm' | 'employee' | 'platform_support';
   status: 'pendiente_activacion' | 'activo' | 'inactivo';
   displayName: string;
   anonymizedId: string;
@@ -203,7 +224,51 @@ interface ServerAccessIndexEntry {
   squad?: string;
   standardDailyHours?: number;
   onboarded?: boolean;
+}
+
+interface ServerAccessIndexEntry extends ServerAccessMembership {
+  memberships?: ServerAccessMembership[];
   updatedAtIso: string;
+}
+
+const MAX_MEMBERSHIPS_PER_HASH = 10;
+
+function extractServerMemberships(entry: ServerAccessIndexEntry | undefined): ServerAccessMembership[] {
+  if (!entry) return [];
+  if (Array.isArray(entry.memberships) && entry.memberships.length > 0) {
+    return entry.memberships.slice(0, MAX_MEMBERSHIPS_PER_HASH);
+  }
+  const { memberships: _m, updatedAtIso: _u, ...single } = entry;
+  return [single];
+}
+
+function mergeServerAccessEntry(
+  existing: ServerAccessIndexEntry | undefined,
+  incoming: ServerAccessMembership,
+  nowIso: string
+): ServerAccessIndexEntry {
+  const prevList = extractServerMemberships(existing);
+  const byTenant = new Map<string, ServerAccessMembership>();
+  for (const m of prevList) {
+    byTenant.set(m.tenantId, m);
+  }
+  const sameTenantPrev = byTenant.get(incoming.tenantId);
+  // Avoid letting generic legacy "Recursos Humanos" overwrite a named staff/master account in the same tenant
+  if (
+    sameTenantPrev &&
+    incoming.anonymizedId === 'RRHH-0001' &&
+    sameTenantPrev.anonymizedId !== 'RRHH-0001'
+  ) {
+    return existing as ServerAccessIndexEntry;
+  }
+  byTenant.set(incoming.tenantId, incoming);
+  const mergedList = Array.from(byTenant.values()).slice(0, MAX_MEMBERSHIPS_PER_HASH);
+  const primary = mergedList.find((m) => m.status !== 'inactivo') || mergedList[0] || incoming;
+  return {
+    ...primary,
+    memberships: mergedList,
+    updatedAtIso: nowIso,
+  };
 }
 
 interface ServerTenantDirectoryEntry {
@@ -1294,7 +1359,7 @@ async function startServer() {
     }
 
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 120) : '';
-    const isPrimary = Boolean(email) && timingSafeTextEqual(email, PLATFORM_OWNER_EMAIL);
+    const isPrimary = isAuthorizedPrimaryOwnerEmail(email);
     const isBackup =
       Boolean(email) &&
       Boolean(PLATFORM_OWNER_BACKUP_EMAIL) &&
@@ -1324,7 +1389,7 @@ async function startServer() {
       backupKey,
       backupKeyHash: `scrypt:${backupSalt}:${backupHash}`,
       createdAtIso,
-      ownerEmail: PLATFORM_OWNER_EMAIL,
+      ownerEmail: email,
       backupEmailConfigured: Boolean(PLATFORM_OWNER_BACKUP_EMAIL),
     });
   });
@@ -1418,8 +1483,8 @@ async function startServer() {
       to: targetEmail,
       userName:
         verification.accountType === 'backup'
-          ? 'Super Admin PulseCheck (Respaldo)'
-          : 'Super Admin PulseCheck',
+          ? 'Super Admin Kaypi (Respaldo)'
+          : 'Super Admin Kaypi',
       code,
       action: 'owner_2fa',
     });
@@ -1588,16 +1653,16 @@ async function startServer() {
 
   // Zero-PII cross-device blind-index directory sync (mirrors authorized tenant staff & collaborators)
   app.post('/api/auth/directory/sync', (req, res) => {
-    const rawAccess = Array.isArray(req.body?.accessEntries) ? req.body.accessEntries.slice(0, 120) : [];
+    const rawAccess = Array.isArray(req.body?.accessEntries) ? req.body.accessEntries.slice(0, 150) : [];
     const rawTenants = Array.isArray(req.body?.tenants) ? req.body.tenants.slice(0, 40) : [];
     const nowIso = new Date().toISOString();
 
-    const validRoles = new Set(['master', 'rrhh', 'lider_pm', 'employee']);
+    const validRoles = new Set(['master', 'rrhh', 'lider_pm', 'employee', 'platform_support']);
     const validStatuses = new Set(['pendiente_activacion', 'activo', 'inactivo']);
     const validTenantStatuses = new Set(['activo', 'prueba', 'suspendido']);
 
-    const syncedHashes: Array<{ hash: string; entry: ServerAccessIndexEntry }> = [];
-    const syncedTenants: ServerTenantDirectoryEntry[] = [];
+    const syncedHashMap = new Map<string, ServerAccessIndexEntry>();
+    const syncedTenantMap = new Map<string, ServerTenantDirectoryEntry>();
 
     for (const rawT of rawTenants) {
       const slug = normalizeDirectorySlug(String(rawT?.slug || ''));
@@ -1624,7 +1689,7 @@ async function startServer() {
         if (oldestKey) serverTenantDirectory.delete(oldestKey);
       }
       serverTenantDirectory.set(slug, tenantEntry);
-      syncedTenants.push(tenantEntry);
+      syncedTenantMap.set(slug, tenantEntry);
     }
 
     for (const item of rawAccess) {
@@ -1647,12 +1712,20 @@ async function startServer() {
       const rawEmailPlain = typeof item?.emailPlain === 'string' ? item.emailPlain.trim().toLowerCase().slice(0, 120) : '';
       const validPlainEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmailPlain) && !rawEmailPlain.includes('•');
       const incomingEnc = typeof item?.emailEnc === 'string' && item.emailEnc.startsWith('enc:v1:') ? item.emailEnc.slice(0, 400) : '';
+      const decryptedFromEnc = incomingEnc ? decryptField(incomingEnc).trim().toLowerCase() : '';
+      const validDecryptedEmail =
+        /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(decryptedFromEnc) && decryptedFromEnc !== '[clave-rotada]';
+
       const emailEnc = incomingEnc || (validPlainEmail ? encryptField(rawEmailPlain) : '');
       const emailMasked =
         (typeof item?.emailMasked === 'string' && item.emailMasked.trim() ? item.emailMasked.trim().slice(0, 120) : '') ||
-        (validPlainEmail ? maskEmail(rawEmailPlain) : 'tu correo corporativo');
+        (validPlainEmail
+          ? maskEmail(rawEmailPlain)
+          : validDecryptedEmail
+            ? maskEmail(decryptedFromEnc)
+            : 'tu correo corporativo');
 
-      const entry: ServerAccessIndexEntry = {
+      const membership: ServerAccessMembership = {
         tenantId,
         tenantSlug,
         tenantName,
@@ -1676,7 +1749,6 @@ async function startServer() {
           ? { standardDailyHours: item.standardDailyHours }
           : {}),
         ...(typeof item?.onboarded === 'boolean' ? { onboarded: item.onboarded } : {}),
-        updatedAtIso: nowIso,
       };
 
       const hashSet = new Set<string>();
@@ -1698,17 +1770,25 @@ async function startServer() {
       if (validPlainEmail) {
         const emailHashed = hashBlindIndex(rawEmailPlain);
         if (emailHashed) hashSet.add(emailHashed);
+      } else if (validDecryptedEmail) {
+        const emailHashed = hashBlindIndex(decryptedFromEnc);
+        if (emailHashed) hashSet.add(emailHashed);
       }
 
       for (const h of hashSet) {
+        const baseExisting = syncedHashMap.get(h) || serverAccessIndex.get(h);
+        const merged = mergeServerAccessEntry(baseExisting, membership, nowIso);
         if (serverAccessIndex.size >= MAX_ACCESS_INDEX_ENTRIES && !serverAccessIndex.has(h)) {
           const oldestKey = serverAccessIndex.keys().next().value;
           if (oldestKey) serverAccessIndex.delete(oldestKey);
         }
-        serverAccessIndex.set(h, entry);
-        syncedHashes.push({ hash: h, entry });
+        serverAccessIndex.set(h, merged);
+        syncedHashMap.set(h, merged);
       }
     }
+
+    const syncedHashes = Array.from(syncedHashMap.entries()).map(([hash, entry]) => ({ hash, entry }));
+    const syncedTenants = Array.from(syncedTenantMap.values());
 
     res.json({
       ok: true,
@@ -1999,6 +2079,91 @@ async function startServer() {
         }),
         source: 'local_fallback',
         note: 'No se pudo contactar a Gemini; se usó análisis ejecutivo local.',
+      });
+    }
+  });
+
+  app.post('/api/ai/draft-audit-reason', async (req, res) => {
+    const rawTarget = typeof req.body?.targetLabel === 'string' ? req.body.targetLabel.trim().slice(0, 120) : '';
+    const rawCategory = typeof req.body?.category === 'string' ? req.body.category.trim().slice(0, 40) : 'consultora';
+    const rawChanges = Array.isArray(req.body?.changes) ? req.body.changes.slice(0, 15) : [];
+
+    const sanitizeDiffValue = (field: string, value: string): string => {
+      const clean = String(value || '').trim().slice(0, 140);
+      if (/correo|email/i.test(field) && clean.includes('@') && !clean.includes('•')) {
+        return maskEmail(clean);
+      }
+      if (/tel[eé]fono|celular|phone/i.test(field) && /\d{6,}/.test(clean)) {
+        return maskPhone(clean);
+      }
+      return clean;
+    };
+
+    const changes = rawChanges
+      .map((item: Record<string, unknown>) => {
+        const field = String(item?.field || '').trim().slice(0, 60);
+        const before = sanitizeDiffValue(field, String(item?.before ?? ''));
+        const after = sanitizeDiffValue(field, String(item?.after ?? ''));
+        return { field, before, after };
+      })
+      .filter((c: { field: string; before: string; after: string }) => c.field.length > 0 && c.before !== c.after);
+
+    if (changes.length === 0) {
+      res.status(400).json({ error: 'Realiza al menos un cambio antes de redactar el motivo con IA.' });
+      return;
+    }
+
+    if (!ai) {
+      res.status(503).json({
+        error: 'El asistente IA no está disponible porque falta configurar GEMINI_API_KEY en el servidor.',
+      });
+      return;
+    }
+
+    try {
+      const interaction = await ai.interactions.create({
+        model: GEMINI_MODEL,
+        input: JSON.stringify({
+          entidad: rawTarget || 'Consultora',
+          categoria: rawCategory,
+          cambios: changes,
+        }),
+        system_instruction:
+          `Eres un asistente de auditoría y backoffice para la plataforma ${APP_NAME}. A partir de la lista de cambios (campo, valor anterior y valor nuevo), redacta UN solo texto breve, claro y profesional en español (máximo 180 caracteres, una sola oración, sin comillas ni viñetas) que sirva como "Motivo del cambio" para la bitácora maestra de auditoría. Menciona los cambios clave de forma natural y concreta.`,
+        store: false,
+        generation_config: {
+          thinking_level: 'low',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              reason: {
+                type: 'string',
+                description: 'Texto breve en español (máx. 180 caracteres) resumiendo el motivo del cambio para auditoría.',
+              },
+            },
+            required: ['reason'],
+          },
+        },
+      });
+
+      const outputText = interaction.output_text?.trim();
+      if (!outputText) {
+        throw new Error('Respuesta vacía del modelo');
+      }
+      const parsed = JSON.parse(outputText) as { reason?: string };
+      const reason = String(parsed.reason || '').replace(/^["'«]+|["'»]+$/g, '').trim().slice(0, 220);
+      if (!reason) {
+        throw new Error('No se recibió texto redactado');
+      }
+      res.json({ reason, source: 'gemini' });
+    } catch (error) {
+      console.error('Error Gemini draft-audit-reason:', error instanceof Error ? error.message : String(error));
+      res.status(502).json({
+        error: 'No se pudo generar el borrador con IA en este momento. Puedes escribir el motivo manualmente.',
       });
     }
   });

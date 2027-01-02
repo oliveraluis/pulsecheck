@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -14,18 +15,32 @@ import {
 } from 'firebase/firestore';
 import { APP_CONFIG, slugifyKey } from '../config/appConfig';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  encryptPiiBatch,
+  maskBirthDateLocal,
+  maskDniLocal,
+  maskEmailLocal,
+  maskPhoneLocal,
+} from './piiCrypto';
 import type {
   AccessIndexEntry,
   AccessIndexRole,
+  AccessMembership,
   AdjustmentRequest,
+  ArdRecord,
   AttendanceRecord,
   AuditLogEvent,
   ConsultoraTenant,
   EmployeeRecord,
   EmployeeStatus,
+  IsoControlRecord,
   JustificationCategory,
   AiEngineSource,
+  PlatformAuditEvent,
+  PlatformConfigDoc,
+  PlatformSupportAccount,
   PreferredVerification,
+  ReleaseTicketRecord,
   SiteLocation,
   SiteType,
   TeamMember,
@@ -33,6 +48,7 @@ import type {
   TenantPayment,
   ValidationMethod,
 } from '../types';
+import { normalizeLegalProvider } from './legalContract';
 
 export function formatTimeDisplay(date: Date): string {
   return date.toLocaleTimeString('es-PE', {
@@ -798,7 +814,17 @@ export function subscribeEmployeeDirectory(
   return onSnapshot(
     q,
     (snap) => {
-      const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EmployeeRecord, 'id'>) }));
+      const items = snap.docs.map((d) => {
+        const raw = d.data() as Partial<EmployeeRecord>;
+        return {
+          ...(raw as Omit<EmployeeRecord, 'id'>),
+          id: d.id,
+          dni: raw.dniMasked || (raw.dni ? maskDniLocal(raw.dni) : '••••••'),
+          email: raw.emailMasked || (raw.email ? maskEmailLocal(raw.email) : '•••@•••'),
+          phone: raw.phoneMasked || (raw.phone ? maskPhoneLocal(raw.phone) : '••••••'),
+          birthDate: raw.birthDateMasked || (raw.birthDate ? maskBirthDateLocal(raw.birthDate) : ''),
+        } as EmployeeRecord;
+      });
       items.sort((a, b) => a.fullName.localeCompare(b.fullName));
       onData(items);
     },
@@ -810,6 +836,127 @@ export function subscribeEmployeeDirectory(
       }
     }
   );
+}
+
+/**
+ * Automatically migrates any legacy Firestore /employeeDirectory documents that still contain
+ * plaintext PII fields (dni, email, phone, birthDate) into strictly encrypted-only documents.
+ */
+export async function migrateLegacyEmployeeDirectoryToEncryptedOnly(): Promise<number> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return 0;
+
+  let snap;
+  try {
+    snap = await getDocs(query(collection(db, 'employeeDirectory'), limit(100)));
+  } catch {
+    return 0;
+  }
+
+  const legacyDocs = snap.docs.filter((d) => {
+    const raw = d.data() as Record<string, unknown>;
+    return 'dni' in raw || 'email' in raw || 'phone' in raw || 'birthDate' in raw;
+  });
+  if (legacyDocs.length === 0) return 0;
+
+  let migrated = 0;
+  for (const d of legacyDocs) {
+    const raw = d.data() as Record<string, unknown>;
+    const plainDni = typeof raw.dni === 'string' ? raw.dni.trim() : '';
+    const plainEmail = typeof raw.email === 'string' ? raw.email.trim().toLowerCase() : '';
+    const plainPhone = typeof raw.phone === 'string' ? raw.phone.trim() : '';
+    const plainBirthDate = typeof raw.birthDate === 'string' ? raw.birthDate.trim() : '';
+
+    let dniEnc = typeof raw.dniEnc === 'string' && raw.dniEnc.startsWith('enc:v1:') ? raw.dniEnc : '';
+    let emailEnc = typeof raw.emailEnc === 'string' && raw.emailEnc.startsWith('enc:v1:') ? raw.emailEnc : '';
+    let phoneEnc = typeof raw.phoneEnc === 'string' && raw.phoneEnc.startsWith('enc:v1:') ? raw.phoneEnc : '';
+    let birthDateEnc =
+      typeof raw.birthDateEnc === 'string' && raw.birthDateEnc.startsWith('enc:v1:') ? raw.birthDateEnc : '';
+    let dniMasked = typeof raw.dniMasked === 'string' && raw.dniMasked ? raw.dniMasked : '';
+    let emailMasked = typeof raw.emailMasked === 'string' && raw.emailMasked ? raw.emailMasked : '';
+    let phoneMasked = typeof raw.phoneMasked === 'string' && raw.phoneMasked ? raw.phoneMasked : '';
+    let birthDateMasked = typeof raw.birthDateMasked === 'string' ? raw.birthDateMasked : '';
+    let dniHash = typeof raw.dniHash === 'string' ? raw.dniHash : '';
+    let emailHash = typeof raw.emailHash === 'string' ? raw.emailHash : '';
+    let phoneHash = typeof raw.phoneHash === 'string' ? raw.phoneHash : '';
+
+    if ((!dniEnc || !emailEnc || !phoneEnc) && (plainDni || plainEmail || plainPhone)) {
+      const encList = await encryptPiiBatch([
+        {
+          dni: plainDni || '00000000',
+          email: plainEmail || 'sin-correo@empresa.local',
+          phone: plainPhone || '000000000',
+          birthDate: plainBirthDate,
+        },
+      ]);
+      const enc = encList?.[0];
+      if (enc) {
+        if (!dniEnc && enc.dniEnc) dniEnc = enc.dniEnc;
+        if (!emailEnc && enc.emailEnc) emailEnc = enc.emailEnc;
+        if (!phoneEnc && enc.phoneEnc) phoneEnc = enc.phoneEnc;
+        if (!birthDateEnc && enc.birthDateEnc) birthDateEnc = enc.birthDateEnc;
+        if (!dniMasked && enc.dniMasked) dniMasked = enc.dniMasked;
+        if (!emailMasked && enc.emailMasked) emailMasked = enc.emailMasked;
+        if (!phoneMasked && enc.phoneMasked) phoneMasked = enc.phoneMasked;
+        if (!birthDateMasked && enc.birthDateMasked) birthDateMasked = enc.birthDateMasked;
+        if (!dniHash && enc.dniHash) dniHash = enc.dniHash;
+        if (!emailHash && enc.emailHash) emailHash = enc.emailHash;
+        if (!phoneHash && enc.phoneHash) phoneHash = enc.phoneHash;
+      }
+    }
+
+    if (!dniEnc.startsWith('enc:v1:') || !emailEnc.startsWith('enc:v1:') || !phoneEnc.startsWith('enc:v1:')) {
+      continue;
+    }
+
+    const cleanDoc: Record<string, unknown> = {
+      ownerUid: typeof raw.ownerUid === 'string' && raw.ownerUid ? raw.ownerUid : uid,
+      anonymizedId: String(raw.anonymizedId || 'EMP-0000').slice(0, 40),
+      fullName: String(raw.fullName || 'Colaborador').slice(0, 120),
+      dniEnc: dniEnc.slice(0, 400),
+      emailEnc: emailEnc.slice(0, 400),
+      phoneEnc: phoneEnc.slice(0, 400),
+      dniMasked: (dniMasked || maskDniLocal(plainDni || '000000')).slice(0, 40),
+      emailMasked: (emailMasked || maskEmailLocal(plainEmail || 'u@empresa.local')).slice(0, 120),
+      phoneMasked: (phoneMasked || maskPhoneLocal(plainPhone || '000000')).slice(0, 40),
+      piiEncrypted: true,
+      roleTitle: String(raw.roleTitle || 'Consultor').slice(0, 80),
+      project: String(raw.project || 'Asignación General').slice(0, 100),
+      clientName: String(raw.clientName || APP_CONFIG.defaultClient).slice(0, 100),
+      defaultSite: String(raw.defaultSite || 'Remoto').slice(0, 120),
+      contractType: String(raw.contractType || 'Planilla').slice(0, 40),
+      startDate: String(raw.startDate || '').slice(0, 20),
+      onboarded: Boolean(raw.onboarded),
+      preferredVerification: raw.preferredVerification === 'device' ? 'device' : 'otp',
+      status:
+        raw.status === 'activo' || raw.status === 'inactivo' || raw.status === 'pendiente_activacion'
+          ? raw.status
+          : 'pendiente_activacion',
+      createdAt: raw.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof raw.tenantId === 'string' && raw.tenantId) cleanDoc.tenantId = raw.tenantId.slice(0, 80);
+    if (birthDateEnc) cleanDoc.birthDateEnc = birthDateEnc.slice(0, 400);
+    if (birthDateMasked) cleanDoc.birthDateMasked = birthDateMasked.slice(0, 40);
+    if (dniHash) cleanDoc.dniHash = dniHash.slice(0, 128);
+    if (emailHash) cleanDoc.emailHash = emailHash.slice(0, 128);
+    if (phoneHash) cleanDoc.phoneHash = phoneHash.slice(0, 128);
+    if (typeof raw.chapter === 'string' && raw.chapter) cleanDoc.chapter = raw.chapter.slice(0, 80);
+    if (typeof raw.chapterLead === 'string' && raw.chapterLead) cleanDoc.chapterLead = raw.chapterLead.slice(0, 100);
+    if (typeof raw.squad === 'string' && raw.squad) cleanDoc.squad = raw.squad.slice(0, 100);
+    if (typeof raw.standardDailyHours === 'number' && raw.standardDailyHours >= 1 && raw.standardDailyHours <= 24) {
+      cleanDoc.standardDailyHours = raw.standardDailyHours;
+    }
+
+    try {
+      await setDoc(doc(db, 'employeeDirectory', d.id), cleanDoc);
+      migrated += 1;
+    } catch (err) {
+      console.warn('No se pudo migrar documento legacy en employeeDirectory:', d.id, err);
+    }
+  }
+
+  return migrated;
 }
 
 export async function importEmployeesBatchToFirestore(
@@ -824,22 +971,66 @@ export async function importEmployeesBatchToFirestore(
   const uid = auth.currentUser?.uid;
   if (!uid) throw new Error('Sesión no sincronizada con Google.');
 
+  const slice = rows.slice(0, 40);
+  // Guarantee every record has AES-256-GCM encryption before touching Firestore (zero plaintext PII at rest)
+  const needsEncryption = slice.some(
+    (r) =>
+      !r.dniEnc?.startsWith('enc:v1:') ||
+      !r.emailEnc?.startsWith('enc:v1:') ||
+      !r.phoneEnc?.startsWith('enc:v1:')
+  );
+  const freshEnc = needsEncryption
+    ? await encryptPiiBatch(
+        slice.map((r) => ({
+          dni: r.dni,
+          email: r.email,
+          phone: r.phone,
+          birthDate: r.birthDate,
+        }))
+      )
+    : null;
+
   const batch = writeBatch(db);
   const created: EmployeeRecord[] = [];
-  const slice = rows.slice(0, 40);
 
-  for (const r of slice) {
+  for (let i = 0; i < slice.length; i += 1) {
+    const r = slice[i];
+    const enc = freshEnc?.[i];
+    const dniEnc = (r.dniEnc?.startsWith('enc:v1:') ? r.dniEnc : enc?.dniEnc || '').slice(0, 400);
+    const emailEnc = (r.emailEnc?.startsWith('enc:v1:') ? r.emailEnc : enc?.emailEnc || '').slice(0, 400);
+    const phoneEnc = (r.phoneEnc?.startsWith('enc:v1:') ? r.phoneEnc : enc?.phoneEnc || '').slice(0, 400);
+    const birthDateEnc = (r.birthDateEnc?.startsWith('enc:v1:') ? r.birthDateEnc : enc?.birthDateEnc || '').slice(0, 400);
+    if (!dniEnc.startsWith('enc:v1:') || !emailEnc.startsWith('enc:v1:') || !phoneEnc.startsWith('enc:v1:')) {
+      throw new Error('No se pudo cifrar la PII con AES-256-GCM en el servidor. Operación cancelada para evitar texto plano.');
+    }
+
+    const dniHash = (r.dniHash || enc?.dniHash || '').slice(0, 128);
+    const emailHash = (r.emailHash || enc?.emailHash || '').slice(0, 128);
+    const phoneHash = (r.phoneHash || enc?.phoneHash || '').slice(0, 128);
+    const dniMasked = (r.dniMasked || enc?.dniMasked || maskDniLocal(r.dni)).slice(0, 40);
+    const emailMasked = (r.emailMasked || enc?.emailMasked || maskEmailLocal(r.email)).slice(0, 120);
+    const phoneMasked = (r.phoneMasked || enc?.phoneMasked || maskPhoneLocal(r.phone)).slice(0, 40);
+    const birthDateMasked = (r.birthDateMasked || enc?.birthDateMasked || maskBirthDateLocal(r.birthDate)).slice(0, 40);
+
     const cleanDni = r.dni.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
-    const empId = `emp_${cleanDni}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
-    const anon = `EMP-${cleanDni.slice(-6).toUpperCase() || '0000'}`;
-    const docData: Omit<EmployeeRecord, 'id' | 'createdAt' | 'updatedAt'> = {
+    // Use blind-index prefix as document ID so not even the Firestore document ID exposes plaintext DNI
+    const empId = dniHash
+      ? `emp_${dniHash.slice(0, 16)}`
+      : `emp_${cleanDni}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+    const anon = `EMP-${(dniHash ? dniHash.slice(0, 6) : cleanDni.slice(-6) || '0000').toUpperCase()}`;
+
+    // Strictly encrypted-only Firestore payload (ZERO plaintext dni/email/phone/birthDate)
+    const firestorePayload: Record<string, unknown> = {
       ownerUid: uid,
       anonymizedId: anon,
-      dni: r.dni.slice(0, 20),
       fullName: r.fullName.slice(0, 120),
-      email: r.email.toLowerCase().slice(0, 120),
-      phone: r.phone.slice(0, 30),
-      birthDate: r.birthDate.slice(0, 20),
+      dniEnc,
+      emailEnc,
+      phoneEnc,
+      dniMasked,
+      emailMasked,
+      phoneMasked,
+      piiEncrypted: true,
       roleTitle: (r.roleTitle || 'Consultor').slice(0, 80),
       project: (r.project || 'Asignación General').slice(0, 100),
       clientName: (r.clientName || APP_CONFIG.defaultClient).slice(0, 100),
@@ -849,40 +1040,76 @@ export async function importEmployeesBatchToFirestore(
       onboarded: false,
       preferredVerification: 'otp' as PreferredVerification,
       status: 'pendiente_activacion' as const,
-      ...(tenantId || r.tenantId ? { tenantId: (tenantId || r.tenantId || '').slice(0, 80) } : {}),
-      ...(r.dniEnc ? { dniEnc: r.dniEnc.slice(0, 400) } : {}),
-      ...(r.emailEnc ? { emailEnc: r.emailEnc.slice(0, 400) } : {}),
-      ...(r.phoneEnc ? { phoneEnc: r.phoneEnc.slice(0, 400) } : {}),
-      ...(r.birthDateEnc ? { birthDateEnc: r.birthDateEnc.slice(0, 400) } : {}),
-      ...(r.dniMasked ? { dniMasked: r.dniMasked.slice(0, 40) } : {}),
-      ...(r.emailMasked ? { emailMasked: r.emailMasked.slice(0, 120) } : {}),
-      ...(r.phoneMasked ? { phoneMasked: r.phoneMasked.slice(0, 40) } : {}),
-      ...(r.birthDateMasked ? { birthDateMasked: r.birthDateMasked.slice(0, 40) } : {}),
-      ...(r.dniHash ? { dniHash: r.dniHash.slice(0, 128) } : {}),
-      ...(r.emailHash ? { emailHash: r.emailHash.slice(0, 128) } : {}),
-      ...(r.phoneHash ? { phoneHash: r.phoneHash.slice(0, 128) } : {}),
-      ...(typeof r.piiEncrypted === 'boolean' ? { piiEncrypted: r.piiEncrypted } : {}),
-    };
-    batch.set(doc(db, 'employeeDirectory', empId), {
-      ...docData,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (tenantId || r.tenantId) firestorePayload.tenantId = (tenantId || r.tenantId || '').slice(0, 80);
+    if (birthDateEnc) firestorePayload.birthDateEnc = birthDateEnc;
+    if (birthDateMasked) firestorePayload.birthDateMasked = birthDateMasked;
+    if (dniHash) firestorePayload.dniHash = dniHash;
+    if (emailHash) firestorePayload.emailHash = emailHash;
+    if (phoneHash) firestorePayload.phoneHash = phoneHash;
+    if (r.chapter) firestorePayload.chapter = r.chapter.slice(0, 80);
+    if (r.chapterLead) firestorePayload.chapterLead = r.chapterLead.slice(0, 100);
+    if (r.squad) firestorePayload.squad = r.squad.slice(0, 100);
+    if (typeof r.standardDailyHours === 'number' && r.standardDailyHours >= 1 && r.standardDailyHours <= 24) {
+      firestorePayload.standardDailyHours = r.standardDailyHours;
+    }
+
+    batch.set(doc(db, 'employeeDirectory', empId), firestorePayload);
     batch.set(doc(db, 'teamMembers', `mem_${anon}`), {
       ownerUid: uid,
       anonymizedId: anon,
-      displayName: docData.fullName.slice(0, 100),
-      roleTitle: docData.roleTitle,
-      project: docData.project,
-      clientName: docData.clientName,
+      displayName: r.fullName.slice(0, 100),
+      roleTitle: (r.roleTitle || 'Consultor').slice(0, 80),
+      project: (r.project || 'Asignación General').slice(0, 100),
+      clientName: (r.clientName || APP_CONFIG.defaultClient).slice(0, 100),
       weeklyHours: 0,
       status: 'pendiente',
-      currentSiteLabel: docData.defaultSite,
+      currentSiteLabel: (r.defaultSite || 'Remoto').slice(0, 120),
       lastCheckInDisplay: '',
       isPrimaryDemoUser: false,
       updatedAt: serverTimestamp(),
     });
-    created.push({ id: empId, ...docData });
+
+    // Return masked + encrypted record to UI state (no plaintext persisted)
+    created.push({
+      id: empId,
+      ownerUid: uid,
+      tenantId: (tenantId || r.tenantId || undefined)?.slice(0, 80),
+      anonymizedId: anon,
+      dni: dniMasked,
+      fullName: r.fullName.slice(0, 120),
+      email: emailMasked,
+      phone: phoneMasked,
+      birthDate: birthDateMasked,
+      dniEnc,
+      emailEnc,
+      phoneEnc,
+      ...(birthDateEnc ? { birthDateEnc } : {}),
+      dniMasked,
+      emailMasked,
+      phoneMasked,
+      birthDateMasked,
+      dniHash,
+      emailHash,
+      phoneHash,
+      piiEncrypted: true,
+      roleTitle: (r.roleTitle || 'Consultor').slice(0, 80),
+      project: (r.project || 'Asignación General').slice(0, 100),
+      clientName: (r.clientName || APP_CONFIG.defaultClient).slice(0, 100),
+      defaultSite: (r.defaultSite || 'Remoto').slice(0, 120),
+      contractType: (r.contractType || 'Planilla').slice(0, 40),
+      startDate: (r.startDate || '').slice(0, 20),
+      chapter: r.chapter,
+      chapterLead: r.chapterLead,
+      squad: r.squad,
+      standardDailyHours: r.standardDailyHours,
+      defaultActivities: r.defaultActivities,
+      onboarded: false,
+      preferredVerification: 'otp' as PreferredVerification,
+      status: 'pendiente_activacion' as const,
+    });
   }
 
   batch.set(doc(db, 'auditLogs', makeSafeId('log')), {
@@ -893,7 +1120,7 @@ export async function importEmployeesBatchToFirestore(
     action: 'IMPORTACION_EXCEL_PADRON',
     validationMethod: 'AES_256_GCM',
     integrityStatus: 'INTEGRO',
-    detail: `Importación masiva de ${created.length} colaboradores por RR.HH. / proveedor.`.slice(0, 290),
+    detail: `Alta cifrada (cero texto plano) de ${created.length} colaboradores por RR.HH. / proveedor.`.slice(0, 290),
     createdAt: serverTimestamp(),
   });
 
@@ -909,9 +1136,99 @@ export async function saveTenantToFirestore(tenant: ConsultoraTenant): Promise<v
   const uid = auth.currentUser?.uid;
   if (!uid) return;
   const safeId = tenant.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  const tenantRef = doc(db, 'tenants', safeId);
+
+  // Preserve immutable ownerUid & createdAtIso if tenant doc already exists in Firestore
+  let preservedOwnerUid = uid;
+  let preservedCreatedAtIso = tenant.createdAtIso.slice(0, 40);
   try {
-    await setDoc(doc(db, 'tenants', safeId), {
-      ownerUid: uid,
+    const existingSnap = await getDoc(tenantRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      if (typeof existingData.ownerUid === 'string' && existingData.ownerUid) {
+        preservedOwnerUid = existingData.ownerUid;
+      }
+      if (typeof existingData.createdAtIso === 'string' && existingData.createdAtIso.length >= 10) {
+        preservedCreatedAtIso = existingData.createdAtIso.slice(0, 40);
+      }
+    }
+  } catch {
+    // Continue with local metadata
+  }
+
+  // Encrypt HR email & staffAccounts email/phone so Firestore stores ZERO plaintext contact PII
+  const rawStaff = Array.isArray(tenant.staffAccounts) ? tenant.staffAccounts.slice(0, 30) : [];
+  const hrPlain =
+    tenant.hrEmail && !tenant.hrEmail.includes('•') && tenant.hrEmail.includes('@')
+      ? tenant.hrEmail.trim().toLowerCase()
+      : '';
+  const encryptQueue: Array<{ dni: string; email: string; phone: string; birthDate: string }> = [];
+  const hrNeedsEnc = Boolean(hrPlain && !tenant.hrEmailEnc?.startsWith('enc:v1:'));
+  if (hrNeedsEnc) {
+    encryptQueue.push({ dni: '', email: hrPlain, phone: '', birthDate: '' });
+  }
+  const staffEncryptIdx = new Map<number, number>();
+  rawStaff.forEach((s, idx) => {
+    const plainEmail = s.email && !s.email.includes('•') && s.email.includes('@') ? s.email.trim().toLowerCase() : '';
+    const plainPhone = s.phone && !s.phone.includes('•') ? s.phone.trim() : '';
+    const needsEmailEnc = Boolean(plainEmail && !s.emailEnc?.startsWith('enc:v1:'));
+    const needsPhoneEnc = Boolean(plainPhone && !s.phoneEnc?.startsWith('enc:v1:'));
+    if (needsEmailEnc || needsPhoneEnc) {
+      staffEncryptIdx.set(idx, encryptQueue.length);
+      encryptQueue.push({
+        dni: '',
+        email: plainEmail,
+        phone: plainPhone,
+        birthDate: '',
+      });
+    }
+  });
+
+  const encBundles = encryptQueue.length > 0 ? await encryptPiiBatch(encryptQueue) : null;
+  const hrBundle = hrNeedsEnc ? encBundles?.[0] : undefined;
+  const hrEmailMasked = (
+    tenant.hrEmailMasked ||
+    hrBundle?.emailMasked ||
+    (hrPlain ? maskEmailLocal(hrPlain) : tenant.hrEmail || '')
+  ).slice(0, 120);
+  const hrEmailEnc = (tenant.hrEmailEnc || hrBundle?.emailEnc || '').slice(0, 400);
+  const hrEmailHash = (tenant.hrEmailHash || hrBundle?.emailHash || '').slice(0, 128);
+
+  const sanitizedStaff = rawStaff.map((s, idx) => {
+    const bIdx = staffEncryptIdx.get(idx);
+    const b = typeof bIdx === 'number' ? encBundles?.[bIdx] : undefined;
+    const plainEmail = s.email && !s.email.includes('•') && s.email.includes('@') ? s.email.trim().toLowerCase() : '';
+    const plainPhone = s.phone && !s.phone.includes('•') ? s.phone.trim() : '';
+    const emailMasked = (s.emailMasked || b?.emailMasked || (plainEmail ? maskEmailLocal(plainEmail) : s.email || '')).slice(0, 120);
+    const emailEnc = (s.emailEnc || b?.emailEnc || '').slice(0, 400);
+    const emailHash = (s.emailHash || b?.emailHash || '').slice(0, 128);
+    const phoneMasked = (s.phoneMasked || b?.phoneMasked || (plainPhone ? maskPhoneLocal(plainPhone) : '')).slice(0, 40);
+    const phoneEnc = (s.phoneEnc || b?.phoneEnc || '').slice(0, 400);
+    const phoneHash = (s.phoneHash || b?.phoneHash || '').slice(0, 128);
+    const safeCreatedBy =
+      s.createdBy && s.createdBy.includes('@') && !s.createdBy.includes('•')
+        ? maskEmailLocal(s.createdBy)
+        : String(s.createdBy || 'admin');
+
+    return {
+      id: String(s.id || '').slice(0, 80),
+      role: s.role === 'lider' ? 'lider' : 'rrhh',
+      fullName: String(s.fullName || '').slice(0, 120),
+      emailMasked,
+      ...(emailEnc ? { emailEnc } : {}),
+      ...(emailHash ? { emailHash } : {}),
+      ...(phoneMasked ? { phoneMasked } : {}),
+      ...(phoneEnc ? { phoneEnc } : {}),
+      ...(phoneHash ? { phoneHash } : {}),
+      status: s.status === 'inactivo' ? 'inactivo' : 'activo',
+      createdBy: safeCreatedBy.slice(0, 120),
+      createdAtIso: String(s.createdAtIso || new Date().toISOString()).slice(0, 40),
+    };
+  });
+
+  try {
+    await setDoc(tenantRef, {
+      ownerUid: preservedOwnerUid,
       slug: tenant.slug.slice(0, 40),
       name: tenant.name.slice(0, 120),
       ruc: tenant.ruc.slice(0, 20),
@@ -934,22 +1251,38 @@ export async function saveTenantToFirestore(tenant: ConsultoraTenant): Promise<v
       managerPhoneMasked: (tenant.managerPhoneMasked || '').slice(0, 40),
       ...(tenant.managerEmailEnc ? { managerEmailEnc: tenant.managerEmailEnc.slice(0, 400) } : {}),
       ...(tenant.managerPhoneEnc ? { managerPhoneEnc: tenant.managerPhoneEnc.slice(0, 400) } : {}),
-      hrEmail: tenant.hrEmail.slice(0, 120),
-      ...(Array.isArray(tenant.staffAccounts)
+      hrEmail: hrEmailMasked,
+      ...(hrEmailMasked ? { hrEmailMasked } : {}),
+      ...(hrEmailEnc ? { hrEmailEnc } : {}),
+      ...(hrEmailHash ? { hrEmailHash } : {}),
+      ...(sanitizedStaff.length > 0 ? { staffAccounts: sanitizedStaff } : {}),
+      ...(typeof tenant.hrOnboarded === 'boolean' ? { hrOnboarded: tenant.hrOnboarded } : {}),
+      ...(tenant.contract
         ? {
-            staffAccounts: tenant.staffAccounts.slice(0, 30).map((s) => ({
-              id: String(s.id || '').slice(0, 80),
-              role: s.role === 'lider' ? 'lider' : 'rrhh',
-              fullName: String(s.fullName || '').slice(0, 120),
-              email: String(s.email || '').trim().toLowerCase().slice(0, 120),
-              ...(s.phone ? { phone: String(s.phone).slice(0, 30) } : {}),
-              status: s.status === 'inactivo' ? 'inactivo' : 'activo',
-              createdBy: String(s.createdBy || '').slice(0, 120),
-              createdAtIso: String(s.createdAtIso || new Date().toISOString()).slice(0, 40),
-            })),
+            contract: {
+              contractCode: String(tenant.contract.contractCode || '').slice(0, 60),
+              version: String(tenant.contract.version || 'v1.0-PE-2026').slice(0, 40),
+              status: tenant.contract.status === 'firmado' ? 'firmado' : 'pendiente_firma',
+              issuedAtIso: String(tenant.contract.issuedAtIso || new Date().toISOString()).slice(0, 40),
+              providerSnapshot: normalizeLegalProvider(tenant.contract.providerSnapshot),
+              ...(tenant.contract.signedAtIso ? { signedAtIso: String(tenant.contract.signedAtIso).slice(0, 40) } : {}),
+              ...(tenant.contract.signerName ? { signerName: String(tenant.contract.signerName).slice(0, 120) } : {}),
+              ...(tenant.contract.signerRole ? { signerRole: String(tenant.contract.signerRole).slice(0, 80) } : {}),
+              ...(tenant.contract.signerDniMasked ? { signerDniMasked: String(tenant.contract.signerDniMasked).slice(0, 40) } : {}),
+              ...(tenant.contract.signerEmailMasked ? { signerEmailMasked: String(tenant.contract.signerEmailMasked).slice(0, 120) } : {}),
+              ...(tenant.contract.authMethod ? { authMethod: String(tenant.contract.authMethod).slice(0, 40) } : {}),
+              ...(tenant.contract.documentHash ? { documentHash: String(tenant.contract.documentHash).slice(0, 128) } : {}),
+              ...(typeof tenant.contract.acceptedNda === 'boolean' ? { acceptedNda: tenant.contract.acceptedNda } : {}),
+              ...(typeof tenant.contract.acceptedDataProtection === 'boolean'
+                ? { acceptedDataProtection: tenant.contract.acceptedDataProtection }
+                : {}),
+              ...(typeof tenant.contract.acceptedServiceTerms === 'boolean'
+                ? { acceptedServiceTerms: tenant.contract.acceptedServiceTerms }
+                : {}),
+            },
           }
         : {}),
-      createdAtIso: tenant.createdAtIso.slice(0, 40),
+      createdAtIso: preservedCreatedAtIso,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -970,7 +1303,21 @@ export function subscribeTenants(
   return onSnapshot(
     q,
     (snap) => {
-      const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Partial<ConsultoraTenant>) }));
+      const items = snap.docs.map((d) => {
+        const raw = d.data() as Partial<ConsultoraTenant>;
+        const normalizedStaff = Array.isArray(raw.staffAccounts)
+          ? raw.staffAccounts.map((s) => ({
+              ...s,
+              email: s.email || s.emailMasked || '',
+              phone: s.phone || s.phoneMasked || undefined,
+            }))
+          : undefined;
+        return {
+          ...raw,
+          id: d.id,
+          ...(normalizedStaff ? { staffAccounts: normalizedStaff } : {}),
+        };
+      });
       onData(items);
     },
     (error) => {
@@ -1017,15 +1364,62 @@ export interface SyncTenantDirectoryInput {
   domains: string[];
 }
 
+export function extractMembershipsFromEntry(entry: AccessIndexEntry | null | undefined): AccessMembership[] {
+  if (!entry) return [];
+  if (Array.isArray(entry.memberships) && entry.memberships.length > 0) {
+    return entry.memberships.slice(0, 10);
+  }
+  const { ownerUid: _o, memberships: _m, updatedAt: _u, ...single } = entry;
+  return [single];
+}
+
+function sanitizeAccessMembership(m: AccessMembership): AccessMembership | null {
+  const cleanTenantId = String(m.tenantId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  const cleanSlug = String(m.tenantSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40);
+  const cleanAnon = String(m.anonymizedId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+  const cleanTenantName = String(m.tenantName || '').trim().slice(0, 120);
+  const cleanDisplayName = String(m.displayName || '').trim().slice(0, 120);
+  if (!cleanTenantId || cleanSlug.length < 2 || cleanAnon.length < 3 || cleanDisplayName.length < 2 || cleanTenantName.length < 2) {
+    return null;
+  }
+  const out: AccessMembership = {
+    tenantId: cleanTenantId,
+    tenantSlug: cleanSlug,
+    tenantName: cleanTenantName,
+    role: m.role,
+    status: m.status,
+    displayName: cleanDisplayName,
+    anonymizedId: cleanAnon,
+    emailMasked: String(m.emailMasked || 'tu correo corporativo').slice(0, 120),
+  };
+  if (m.employeeId) out.employeeId = String(m.employeeId).slice(0, 80);
+  if (m.emailEnc) out.emailEnc = String(m.emailEnc).slice(0, 400);
+  if (m.roleTitle) out.roleTitle = String(m.roleTitle).slice(0, 80);
+  if (m.project) out.project = String(m.project).slice(0, 100);
+  if (m.clientName) out.clientName = String(m.clientName).slice(0, 100);
+  if (m.defaultSite) out.defaultSite = String(m.defaultSite).slice(0, 120);
+  if (m.chapter) out.chapter = String(m.chapter).slice(0, 80);
+  if (m.chapterLead) out.chapterLead = String(m.chapterLead).slice(0, 100);
+  if (m.squad) out.squad = String(m.squad).slice(0, 100);
+  if (typeof m.standardDailyHours === 'number' && m.standardDailyHours >= 1 && m.standardDailyHours <= 24) {
+    out.standardDailyHours = m.standardDailyHours;
+  }
+  if (typeof m.onboarded === 'boolean') out.onboarded = m.onboarded;
+  return out;
+}
+
 export async function syncCrossDeviceDirectory(params: {
   accessEntries?: SyncAccessIndexInput[];
   tenants?: SyncTenantDirectoryInput[];
   writeToFirestore?: boolean;
-}): Promise<void> {
+}): Promise<{ serverSynced: boolean; firestoreWritten: number; firestoreErrors: number }> {
   const accessEntries = params.accessEntries || [];
   const tenants = params.tenants || [];
-  if (accessEntries.length === 0 && tenants.length === 0) return;
+  if (accessEntries.length === 0 && tenants.length === 0) {
+    return { serverSynced: false, firestoreWritten: 0, firestoreErrors: 0 };
+  }
 
+  let serverSynced = false;
   let syncedHashes: Array<{ hash: string; entry: AccessIndexEntry }> = [];
   let syncedTenants: TenantDirectoryEntry[] = [];
 
@@ -1036,6 +1430,7 @@ export async function syncCrossDeviceDirectory(params: {
       body: JSON.stringify({ accessEntries, tenants }),
     });
     if (res.ok) {
+      serverSynced = true;
       const data = (await res.json()) as {
         syncedHashes?: Array<{ hash: string; entry: AccessIndexEntry }>;
         syncedTenants?: TenantDirectoryEntry[];
@@ -1043,85 +1438,102 @@ export async function syncCrossDeviceDirectory(params: {
       if (Array.isArray(data.syncedHashes)) syncedHashes = data.syncedHashes;
       if (Array.isArray(data.syncedTenants)) syncedTenants = data.syncedTenants;
     }
-  } catch {
-    // Non-blocking network fallback
+  } catch (err) {
+    console.warn('Error sincronizando directorio en servidor:', err);
   }
 
   const uid = auth.currentUser?.uid;
-  if (!params.writeToFirestore || !uid) return;
-
-  // Persist blind-indexed records & public non-PII tenant routing into Firestore in batches
-  const ops: Array<() => void> = [];
-  const batch = writeBatch(db);
-  let opCount = 0;
-
-  for (const item of syncedHashes) {
-    if (!/^[a-f0-9]{32}$/.test(item.hash)) continue;
-    const e = item.entry;
-    const cleanTenantId = String(e.tenantId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
-    const cleanSlug = String(e.tenantSlug || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40);
-    const cleanAnon = String(e.anonymizedId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
-    if (!cleanTenantId || cleanSlug.length < 2 || cleanAnon.length < 3 || e.displayName.length < 2) continue;
-
-    const payload: Record<string, unknown> = {
-      ownerUid: uid,
-      tenantId: cleanTenantId,
-      tenantSlug: cleanSlug,
-      tenantName: e.tenantName.slice(0, 120),
-      role: e.role,
-      status: e.status,
-      displayName: e.displayName.slice(0, 120),
-      anonymizedId: cleanAnon,
-      emailMasked: (e.emailMasked || 'tu correo corporativo').slice(0, 120),
-      updatedAt: serverTimestamp(),
-    };
-    if (e.employeeId) payload.employeeId = e.employeeId.slice(0, 80);
-    if (e.emailEnc) payload.emailEnc = e.emailEnc.slice(0, 400);
-    if (e.roleTitle) payload.roleTitle = e.roleTitle.slice(0, 80);
-    if (e.project) payload.project = e.project.slice(0, 100);
-    if (e.clientName) payload.clientName = e.clientName.slice(0, 100);
-    if (e.defaultSite) payload.defaultSite = e.defaultSite.slice(0, 120);
-    if (e.chapter) payload.chapter = e.chapter.slice(0, 80);
-    if (e.chapterLead) payload.chapterLead = e.chapterLead.slice(0, 100);
-    if (e.squad) payload.squad = e.squad.slice(0, 100);
-    if (typeof e.standardDailyHours === 'number' && e.standardDailyHours >= 1 && e.standardDailyHours <= 24) {
-      payload.standardDailyHours = e.standardDailyHours;
-    }
-    if (typeof e.onboarded === 'boolean') payload.onboarded = e.onboarded;
-
-    if (opCount < 450) {
-      batch.set(doc(db, 'accessIndex', item.hash), payload);
-      opCount += 1;
-      ops.push(() => {});
-    }
+  if (!params.writeToFirestore || !uid) {
+    return { serverSynced, firestoreWritten: 0, firestoreErrors: 0 };
   }
 
+  // Deduplicate by doc ID before writing and preserve memberships from other consultoras
+  const incomingByHash = new Map<string, AccessMembership[]>();
+  for (const item of syncedHashes) {
+    if (!/^[a-f0-9]{32}$/.test(item.hash)) continue;
+    const rawMemberships = extractMembershipsFromEntry(item.entry);
+    const cleanedList = rawMemberships
+      .map(sanitizeAccessMembership)
+      .filter((m): m is AccessMembership => Boolean(m));
+    if (cleanedList.length === 0) continue;
+
+    const existingForHash = incomingByHash.get(item.hash) || [];
+    const byTenant = new Map<string, AccessMembership>();
+    for (const m of existingForHash) byTenant.set(m.tenantId, m);
+    for (const m of cleanedList) byTenant.set(m.tenantId, m);
+    incomingByHash.set(item.hash, Array.from(byTenant.values()).slice(0, 10));
+  }
+
+  const tenantBySlug = new Map<string, Record<string, unknown>>();
   for (const t of syncedTenants) {
     const cleanSlug = String(t.slug || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40);
     const cleanTenantId = String(t.tenantId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
     if (cleanSlug.length < 2 || !cleanTenantId || t.name.length < 2) continue;
-    if (opCount < 490) {
-      batch.set(doc(db, 'tenantDirectory', cleanSlug), {
-        ownerUid: uid,
-        tenantId: cleanTenantId,
-        slug: cleanSlug,
-        name: t.name.slice(0, 120),
-        headquarters: (t.headquarters || 'Oficina Principal').slice(0, 120),
-        status: t.status,
-        domains: (t.domains || []).slice(0, 10).map((d) => String(d).slice(0, 80)),
-        updatedAt: serverTimestamp(),
-      });
-      opCount += 1;
-      ops.push(() => {});
-    }
+    tenantBySlug.set(cleanSlug, {
+      ownerUid: uid,
+      tenantId: cleanTenantId,
+      slug: cleanSlug,
+      name: t.name.slice(0, 120),
+      headquarters: (t.headquarters || 'Oficina Principal').slice(0, 120),
+      status: t.status,
+      domains: (t.domains || []).slice(0, 10).map((d) => String(d).slice(0, 80)),
+      updatedAt: serverTimestamp(),
+    });
   }
 
-  if (ops.length === 0) return;
-  try {
-    await batch.commit();
-  } catch {
-    // Non-blocking: server cache already synced; Firestore may deny if non-admin signed in
+  // Write each entry independently, merging with existing cloud memberships so N consultoras never overwrite each other
+  const tasks: Array<Promise<void>> = [];
+  for (const [hash, incomingMemberships] of incomingByHash.entries()) {
+    tasks.push(
+      (async () => {
+        const docRef = doc(db, 'accessIndex', hash);
+        let mergedList = incomingMemberships;
+        try {
+          const prevSnap = await getDoc(docRef);
+          if (prevSnap.exists()) {
+            const prevMemberships = extractMembershipsFromEntry(prevSnap.data() as AccessIndexEntry)
+              .map(sanitizeAccessMembership)
+              .filter((m): m is AccessMembership => Boolean(m));
+            const byTenant = new Map<string, AccessMembership>();
+            for (const m of prevMemberships) byTenant.set(m.tenantId, m);
+            for (const m of incomingMemberships) byTenant.set(m.tenantId, m);
+            mergedList = Array.from(byTenant.values()).slice(0, 10);
+          }
+        } catch {
+          // Proceed with incoming memberships if existing doc read fails
+        }
+        const primary = mergedList.find((m) => m.status !== 'inactivo') || mergedList[0];
+        if (!primary) return;
+        const payload: Record<string, unknown> = {
+          ownerUid: uid,
+          ...primary,
+          memberships: mergedList,
+          updatedAt: serverTimestamp(),
+        };
+        await setDoc(docRef, payload);
+      })()
+    );
   }
+  for (const [slug, payload] of tenantBySlug.entries()) {
+    tasks.push(setDoc(doc(db, 'tenantDirectory', slug), payload));
+  }
+
+  if (tasks.length === 0) {
+    return { serverSynced, firestoreWritten: 0, firestoreErrors: 0 };
+  }
+
+  const results = await Promise.allSettled(tasks);
+  let firestoreWritten = 0;
+  let firestoreErrors = 0;
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      firestoreWritten += 1;
+    } else {
+      firestoreErrors += 1;
+      console.warn('Firestore cross-device sync write failed:', r.reason);
+    }
+  }
+  return { serverSynced, firestoreWritten, firestoreErrors };
 }
 
 export async function resolveCrossDeviceUser(
@@ -1216,14 +1628,35 @@ export async function saveTenantPaymentToFirestore(payment: TenantPayment): Prom
   const uid = auth.currentUser?.uid;
   if (!uid) return;
   const safeId = payment.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  const paymentRef = doc(db, 'tenantPayments', safeId);
+
+  let preservedOwnerUid = uid;
+  let preservedCreatedAtIso = payment.createdAtIso.slice(0, 40);
   try {
-    await setDoc(doc(db, 'tenantPayments', safeId), {
-      ownerUid: uid,
+    const existingSnap = await getDoc(paymentRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      if (typeof existingData.ownerUid === 'string' && existingData.ownerUid) {
+        preservedOwnerUid = existingData.ownerUid;
+      }
+      if (typeof existingData.createdAtIso === 'string' && existingData.createdAtIso.length >= 10) {
+        preservedCreatedAtIso = existingData.createdAtIso.slice(0, 40);
+      }
+    }
+  } catch {
+    // Continue with current metadata
+  }
+
+  try {
+    await setDoc(paymentRef, {
+      ownerUid: preservedOwnerUid,
       tenantId: payment.tenantId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80),
       tenantName: payment.tenantName.slice(0, 120),
       plan: payment.plan,
       billingCycle: payment.billingCycle,
-      periodLabel: payment.periodLabel.slice(0, 60),
+      periodLabel: payment.periodLabel.slice(0, 80),
+      ...(payment.periodStartIso ? { periodStartIso: payment.periodStartIso.slice(0, 20) } : {}),
+      ...(payment.periodEndIso ? { periodEndIso: payment.periodEndIso.slice(0, 20) } : {}),
       ...(typeof payment.consultantCount === 'number'
         ? { consultantCount: Math.max(1, Math.min(10000, Math.round(payment.consultantCount))) }
         : {}),
@@ -1240,12 +1673,506 @@ export async function saveTenantPaymentToFirestore(payment: TenantPayment): Prom
       ...(payment.receiptFileName ? { receiptFileName: payment.receiptFileName.slice(0, 100) } : {}),
       ...(typeof payment.receiptSizeKb === 'number' ? { receiptSizeKb: Math.max(0, Math.round(payment.receiptSizeKb)) } : {}),
       status: payment.status,
+      ...(payment.reviewedBy ? { reviewedBy: payment.reviewedBy.slice(0, 120) } : {}),
+      ...(payment.reviewedAtIso ? { reviewedAtIso: payment.reviewedAtIso.slice(0, 40) } : {}),
+      ...(payment.reviewOutcome ? { reviewOutcome: payment.reviewOutcome } : {}),
+      ...(payment.reviewNote ? { reviewNote: payment.reviewNote.slice(0, 300) } : {}),
+      ...(payment.reviewAuthMethod ? { reviewAuthMethod: payment.reviewAuthMethod.slice(0, 40) } : {}),
       ...(payment.verifiedBy ? { verifiedBy: payment.verifiedBy.slice(0, 100) } : {}),
       ...(payment.verifiedAtIso ? { verifiedAtIso: payment.verifiedAtIso.slice(0, 40) } : {}),
-      createdAtIso: payment.createdAtIso.slice(0, 40),
+      ...(payment.finalAuthMethod ? { finalAuthMethod: payment.finalAuthMethod.slice(0, 40) } : {}),
+      createdAtIso: preservedCreatedAtIso,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `tenantPayments/${safeId}`);
   }
 }
+
+export function subscribeTenantPayments(
+  isAdminUser: boolean,
+  onData: (payments: TenantPayment[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  if (!isAdminUser) return () => {};
+  const q = query(collection(db, 'tenantPayments'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        ...(d.data() as Omit<TenantPayment, 'id'>),
+        id: d.id,
+      }));
+      items.sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'tenantPayments');
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+export async function savePlatformConfigToFirestore(config: PlatformConfigDoc): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  try {
+    await setDoc(doc(db, 'platformConfig', 'global'), {
+      ownerUid: uid,
+      exchangeRate: Math.max(1, Math.min(20, Number(config.exchangeRate || 3.5))),
+      igvRatePercent: Math.max(0, Math.min(40, Number(config.igvRatePercent ?? 18))),
+      defaultTrialDays: Math.max(1, Math.min(365, Math.round(config.defaultTrialDays || 30))),
+      defaultSiteOptions: (config.defaultSiteOptions && config.defaultSiteOptions.length > 0
+        ? config.defaultSiteOptions
+        : ['Remoto', 'Oficina Principal']
+      )
+        .slice(0, 12)
+        .map((s) => String(s).trim().slice(0, 80))
+        .filter(Boolean),
+      planOverrides: config.planOverrides || {},
+      legalProvider: normalizeLegalProvider(config.legalProvider),
+      ...(config.updatedBy ? { updatedBy: config.updatedBy.slice(0, 120) } : {}),
+      updatedAtIso: (config.updatedAtIso || new Date().toISOString()).slice(0, 40),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'platformConfig/global');
+  }
+}
+
+export function subscribePlatformConfig(
+  isAdminUser: boolean,
+  onData: (config: PlatformConfigDoc | null) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  if (!isAdminUser) return () => {};
+  return onSnapshot(
+    doc(db, 'platformConfig', 'global'),
+    (snap) => {
+      if (!snap.exists()) {
+        onData(null);
+        return;
+      }
+      onData(snap.data() as PlatformConfigDoc);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, 'platformConfig/global');
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+export async function appendPlatformAuditLog(
+  event: Omit<PlatformAuditEvent, 'id' | 'ownerUid' | 'createdAt'> & { id?: string }
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = (event.id || makeSafeId('plog')).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  try {
+    await setDoc(doc(db, 'platformAuditLogs', safeId), {
+      ownerUid: uid,
+      timestampIso: (event.timestampIso || new Date().toISOString()).slice(0, 40),
+      actorEmail: (event.actorEmail || 'admin').slice(0, 120),
+      category: event.category,
+      targetId: (event.targetId || 'global').slice(0, 120),
+      targetLabel: (event.targetLabel || 'Plataforma').slice(0, 140),
+      action: (event.action || 'CAMBIO').slice(0, 80),
+      reason: (event.reason || '').slice(0, 300),
+      changes: (event.changes || []).slice(0, 20).map((c) => ({
+        field: String(c.field || '').slice(0, 80),
+        before: String(c.before ?? '').slice(0, 160),
+        after: String(c.after ?? '').slice(0, 160),
+      })),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `platformAuditLogs/${safeId}`);
+  }
+}
+
+export function subscribePlatformAuditLogs(
+  isAdminUser: boolean,
+  onData: (logs: PlatformAuditEvent[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  if (!isAdminUser) return () => {};
+  const q = query(collection(db, 'platformAuditLogs'), orderBy('createdAt', 'desc'), limit(120));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        ...(d.data() as Omit<PlatformAuditEvent, 'id'>),
+        id: d.id,
+      }));
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'platformAuditLogs');
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+export async function savePlatformSupportToFirestore(staff: PlatformSupportAccount): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = staff.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  const staffRef = doc(db, 'platformStaff', safeId);
+
+  let preservedOwnerUid = uid;
+  let preservedCreatedAtIso = (staff.createdAtIso || new Date().toISOString()).slice(0, 40);
+  try {
+    const existingSnap = await getDoc(staffRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      if (typeof existingData.ownerUid === 'string' && existingData.ownerUid) {
+        preservedOwnerUid = existingData.ownerUid;
+      }
+      if (typeof existingData.createdAtIso === 'string' && existingData.createdAtIso.length >= 10) {
+        preservedCreatedAtIso = existingData.createdAtIso.slice(0, 40);
+      }
+    }
+  } catch {
+    // Continue
+  }
+
+  const plainEmail = staff.email && !staff.email.includes('•') && staff.email.includes('@')
+    ? staff.email.trim().toLowerCase()
+    : '';
+  const plainPhone = staff.phone && !staff.phone.includes('•') ? staff.phone.trim() : '';
+  let emailEnc = (staff.emailEnc || '').slice(0, 400);
+  let emailHash = (staff.emailHash || '').slice(0, 128);
+  let emailMasked = (staff.emailMasked || (plainEmail ? maskEmailLocal(plainEmail) : staff.email || '')).slice(0, 120);
+  let phoneEnc = (staff.phoneEnc || '').slice(0, 400);
+  let phoneHash = (staff.phoneHash || '').slice(0, 128);
+  let phoneMasked = (staff.phoneMasked || (plainPhone ? maskPhoneLocal(plainPhone) : '')).slice(0, 40);
+
+  if ((plainEmail && !emailEnc.startsWith('enc:v1:')) || (plainPhone && !phoneEnc.startsWith('enc:v1:'))) {
+    const enc = (await encryptPiiBatch([{ dni: '', email: plainEmail, phone: plainPhone, birthDate: '' }]))?.[0];
+    if (enc) {
+      if (enc.emailEnc && !emailEnc) emailEnc = enc.emailEnc.slice(0, 400);
+      if (enc.emailHash && !emailHash) emailHash = enc.emailHash.slice(0, 128);
+      if (enc.emailMasked) emailMasked = enc.emailMasked.slice(0, 120);
+      if (enc.phoneEnc && !phoneEnc) phoneEnc = enc.phoneEnc.slice(0, 400);
+      if (enc.phoneHash && !phoneHash) phoneHash = enc.phoneHash.slice(0, 128);
+      if (enc.phoneMasked) phoneMasked = enc.phoneMasked.slice(0, 40);
+    }
+  }
+
+  const safeCreatedBy =
+    staff.createdBy && staff.createdBy.includes('@') && !staff.createdBy.includes('•')
+      ? maskEmailLocal(staff.createdBy)
+      : String(staff.createdBy || 'admin');
+
+  try {
+    await setDoc(staffRef, {
+      ownerUid: preservedOwnerUid,
+      fullName: staff.fullName.trim().slice(0, 120),
+      emailMasked: emailMasked.length >= 5 ? emailMasked : 'sop***@kaypi.pe',
+      ...(emailEnc ? { emailEnc } : {}),
+      ...(emailHash ? { emailHash } : {}),
+      ...(phoneMasked ? { phoneMasked } : {}),
+      ...(phoneEnc ? { phoneEnc } : {}),
+      ...(phoneHash ? { phoneHash } : {}),
+      roleLabel: (staff.roleLabel || 'Soporte de Pagos').trim().slice(0, 80),
+      status: staff.status === 'suspendido' ? 'suspendido' : 'activo',
+      createdBy: safeCreatedBy.slice(0, 120),
+      createdAtIso: preservedCreatedAtIso,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `platformStaff/${safeId}`);
+  }
+}
+
+export function subscribePlatformSupport(
+  isAdminUser: boolean,
+  onData: (staff: PlatformSupportAccount[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  if (!isAdminUser) return () => {};
+  const q = query(collection(db, 'platformStaff'), limit(40));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => {
+        const raw = d.data() as Partial<PlatformSupportAccount>;
+        return {
+          ...raw,
+          id: d.id,
+          fullName: raw.fullName || 'Operador Soporte',
+          email: raw.email || raw.emailMasked || '',
+          emailMasked: raw.emailMasked || raw.email || '',
+          roleLabel: raw.roleLabel || 'Soporte de Pagos',
+          status: raw.status === 'suspendido' ? 'suspendido' : 'activo',
+          createdBy: raw.createdBy || 'admin',
+          createdAtIso: raw.createdAtIso || new Date().toISOString(),
+        } as PlatformSupportAccount;
+      });
+      items.sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'platformStaff');
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+export async function saveIsoControlToFirestore(control: IsoControlRecord): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = control.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  const controlRef = doc(db, 'isoControls', safeId);
+
+  let preservedOwnerUid = uid;
+  try {
+    const existingSnap = await getDoc(controlRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      if (typeof existingData.ownerUid === 'string' && existingData.ownerUid) {
+        preservedOwnerUid = existingData.ownerUid;
+      }
+    }
+  } catch {
+    // Continue with current admin uid
+  }
+
+  const safeUpdatedBy =
+    control.updatedBy && control.updatedBy.includes('@') && !control.updatedBy.includes('•')
+      ? maskEmailLocal(control.updatedBy)
+      : String(control.updatedBy || 'admin');
+
+  try {
+    await setDoc(controlRef, {
+      ownerUid: preservedOwnerUid,
+      standard: control.standard,
+      code: control.code.trim().slice(0, 30),
+      domain: control.domain.trim().slice(0, 80),
+      title: control.title.trim().slice(0, 180),
+      status: control.status,
+      evidenceNote: (control.evidenceNote || '').trim().slice(0, 400),
+      ardIds: (control.ardIds || []).slice(0, 15).map((a) => String(a).trim().slice(0, 20)).filter(Boolean),
+      updatedBy: safeUpdatedBy.slice(0, 120),
+      updatedAtIso: (control.updatedAtIso || new Date().toISOString()).slice(0, 40),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `isoControls/${safeId}`);
+  }
+}
+
+export function subscribeIsoControls(
+  isAdminUser: boolean,
+  onData: (controls: IsoControlRecord[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  if (!isAdminUser) return () => {};
+  const q = query(collection(db, 'isoControls'), limit(80));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        ...(d.data() as Omit<IsoControlRecord, 'id'>),
+        id: d.id,
+      }));
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'isoControls');
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+export async function saveReleaseTicketToFirestore(ticket: ReleaseTicketRecord): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = ticket.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  const ticketRef = doc(db, 'releaseTickets', safeId);
+
+  let preservedOwnerUid = uid;
+  let preservedCreatedAtIso = (ticket.createdAtIso || new Date().toISOString()).slice(0, 40);
+  try {
+    const existingSnap = await getDoc(ticketRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      if (typeof existingData.ownerUid === 'string' && existingData.ownerUid) {
+        preservedOwnerUid = existingData.ownerUid;
+      }
+      if (typeof existingData.createdAtIso === 'string' && existingData.createdAtIso.length >= 10) {
+        preservedCreatedAtIso = existingData.createdAtIso.slice(0, 40);
+      }
+    }
+  } catch {
+    // Continue with current values
+  }
+
+  const safeCreatedBy =
+    ticket.createdBy && ticket.createdBy.includes('@') && !ticket.createdBy.includes('•')
+      ? maskEmailLocal(ticket.createdBy)
+      : String(ticket.createdBy || 'admin');
+
+  const payload: Record<string, unknown> = {
+    ownerUid: preservedOwnerUid,
+    releaseVersion: ticket.releaseVersion.trim().slice(0, 30),
+    title: ticket.title.trim().slice(0, 160),
+    targetEnv: ticket.targetEnv === 'qa' ? 'qa' : 'production',
+    status: ticket.status,
+    ardIds: (ticket.ardIds || []).slice(0, 20).map((a) => String(a).trim().slice(0, 20)).filter(Boolean),
+    impactedProviders: (ticket.impactedProviders || [])
+      .slice(0, 12)
+      .map((p) => String(p).trim().slice(0, 60))
+      .filter(Boolean),
+    firebaseRulesChanged: Boolean(ticket.firebaseRulesChanged),
+    envVarsChanged: Boolean(ticket.envVarsChanged),
+    summary: (ticket.summary || '').trim().slice(0, 600),
+    rollbackPlan: (ticket.rollbackPlan || '').trim().slice(0, 300),
+    createdBy: safeCreatedBy.slice(0, 120),
+    createdAtIso: preservedCreatedAtIso,
+    updatedAtIso: (ticket.updatedAtIso || new Date().toISOString()).slice(0, 40),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (ticket.githubIssueUrl && ticket.githubIssueUrl.trim()) {
+    payload.githubIssueUrl = ticket.githubIssueUrl.trim().slice(0, 240);
+  }
+
+  try {
+    await setDoc(ticketRef, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `releaseTickets/${safeId}`);
+  }
+}
+
+export function subscribeReleaseTickets(
+  isAdminUser: boolean,
+  onData: (tickets: ReleaseTicketRecord[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  if (!isAdminUser) return () => {};
+  const q = query(collection(db, 'releaseTickets'), limit(60));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        ...(d.data() as Omit<ReleaseTicketRecord, 'id'>),
+        id: d.id,
+      }));
+      items.sort((a, b) => (b.updatedAtIso || b.createdAtIso || '').localeCompare(a.updatedAtIso || a.createdAtIso || ''));
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'releaseTickets');
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+export async function saveArdItemToFirestore(item: ArdRecord): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid) return;
+  const safeId = item.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
+  const ardRef = doc(db, 'ardItems', safeId);
+
+  let preservedOwnerUid = uid;
+  let preservedCode = item.code.trim().toUpperCase().slice(0, 16);
+  try {
+    const existingSnap = await getDoc(ardRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as Record<string, unknown>;
+      if (typeof existingData.ownerUid === 'string' && existingData.ownerUid) {
+        preservedOwnerUid = existingData.ownerUid;
+      }
+      if (typeof existingData.code === 'string' && /^ARD-[0-9]{3,4}$/.test(existingData.code)) {
+        preservedCode = existingData.code;
+      }
+    }
+  } catch {
+    // Continue with current values
+  }
+
+  const safeUpdatedBy =
+    item.updatedBy && item.updatedBy.includes('@') && !item.updatedBy.includes('•')
+      ? maskEmailLocal(item.updatedBy)
+      : String(item.updatedBy || 'Director de Plataforma');
+
+  const validIsos = (item.isoStandards || [])
+    .filter((s) => s === 'ISO_27001' || s === 'ISO_27701' || s === 'ISO_9001' || s === 'ISO_25010')
+    .slice(0, 4);
+
+  try {
+    await setDoc(ardRef, {
+      ownerUid: preservedOwnerUid,
+      code: /^ARD-[0-9]{3,4}$/.test(preservedCode) ? preservedCode : 'ARD-015',
+      status: item.status === 'archivado' ? 'archivado' : 'activo',
+      audience:
+        item.audience === 'rrhh' || item.audience === 'operaciones' || item.audience === 'arquitectura'
+          ? item.audience
+          : 'operaciones',
+      togafPhase: (item.togafPhase || 'Fase B: Negocio').trim().slice(0, 60),
+      isoStandards: validIsos.length > 0 ? validIsos : ['ISO_9001'],
+      providers: (item.providers || [])
+        .slice(0, 8)
+        .map((p) => String(p).trim().slice(0, 60))
+        .filter(Boolean),
+      title: item.title.trim().slice(0, 160),
+      scenario: item.scenario.trim().slice(0, 500),
+      solution: item.solution.trim().slice(0, 600),
+      hrBenefit: item.hrBenefit.trim().slice(0, 400),
+      technicalBacking: item.technicalBacking.trim().slice(0, 500),
+      updatedBy: safeUpdatedBy.slice(0, 120),
+      updatedAtIso: (item.updatedAtIso || new Date().toISOString()).slice(0, 40),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `ardItems/${safeId}`);
+  }
+}
+
+export function subscribeArdItems(
+  isAdminUser: boolean,
+  onData: (items: ArdRecord[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  if (!isAdminUser) return () => {};
+  const q = query(collection(db, 'ardItems'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        ...(d.data() as Omit<ArdRecord, 'id'>),
+        id: d.id,
+        isCustom: true,
+      }));
+      onData(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, 'ardItems');
+      } catch (e) {
+        onError(e instanceof Error ? e : new Error(String(e)));
+      }
+    }
+  );
+}
+
+

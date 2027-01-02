@@ -3,6 +3,7 @@ import { ArrowLeft, Globe, Moon, Sun } from 'lucide-react';
 import { APP_CONFIG } from '../config/appConfig';
 import { tenantSubdomainUrl } from '../lib/tenantSeed';
 import type { ConsultoraTenant } from '../types';
+import { KaypiLogoMark } from './KaypiLogoMark';
 
 interface TenantNotFoundViewProps {
   requestedSlug: string;
@@ -28,9 +29,10 @@ export const TenantNotFoundView: React.FC<TenantNotFoundViewProps> = ({
           <button
             type="button"
             onClick={() => onGoHome()}
-            className="text-lg font-bold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 text-lg font-bold tracking-tight text-[#172B4D] dark:text-[#F1F5F9] whitespace-nowrap shrink-0"
           >
-            {APP_CONFIG.appName}
+            <KaypiLogoMark size="md" />
+            <span>{APP_CONFIG.appName}</span>
           </button>
 
           <button

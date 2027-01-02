@@ -323,7 +323,7 @@ export async function exportMonthlyCollaboratorsExcel(
   const excelModule = await import('exceljs');
   const Excel = (excelModule as unknown as { default?: typeof ExcelJS }).default || excelModule;
   const wb = new Excel.Workbook();
-  wb.creator = `${tenantName} — PulseCheck`;
+  wb.creator = `${tenantName} — Kaypi`;
   wb.created = new Date();
 
   const first = reports[0];

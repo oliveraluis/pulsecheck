@@ -1,0 +1,153 @@
+name: Deploy DEV (Automatic on develop)
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Rama o commit SHA a desplegar en DEV (por defecto: develop)'
+        required: false
+        default: 'develop'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate DEV Build, Rules & ISO Suite
+    runs-on: ubuntu-latest
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+    steps:
+      - name: Checkout develop
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Resolve target commit SHA
+        id: resolve
+        run: |
+          TARGET_SHA="$(git rev-parse HEAD)"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Validating DEV commit ${TARGET_SHA}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --include=dev
+          fi
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules
+
+      - name: Run Multi-ISO verification suite
+        run: npm run verify:iso
+
+      - name: Build DEV bundle
+        env:
+          VITE_APP_ENV: development
+          VITE_SUBDOMAIN_SUFFIX: -dev
+          VITE_ENABLE_MOCKS: 'true'
+        run: npm run build
+
+  deploy-dev:
+    name: Deploy Firebase DEV Rules & Render DEV
+    needs: validate
+    runs-on: ubuntu-latest
+    environment:
+      name: development
+      url: ${{ vars.DEV_BASE_URL || 'https://pulsecheck-dev.onrender.com' }}
+    steps:
+      - name: Checkout exact DEV commit SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.target_sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Deploy Firestore Rules to Firebase DEV (when secrets configured)
+        env:
+          FIREBASE_PROJECT_ID_DEV: ${{ secrets.FIREBASE_PROJECT_ID_DEV }}
+          FIREBASE_SERVICE_ACCOUNT_DEV: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_DEV }}
+          FIREBASE_DATABASE_ID_DEV: ${{ secrets.FIREBASE_DATABASE_ID_DEV }}
+        run: |
+          if [ -n "$FIREBASE_SERVICE_ACCOUNT_DEV" ] && [ -n "$FIREBASE_PROJECT_ID_DEV" ]; then
+            SA_FILE="${RUNNER_TEMP}/firebase-sa-dev.json"
+            printf '%s' "$FIREBASE_SERVICE_ACCOUNT_DEV" > "$SA_FILE"
+            chmod 600 "$SA_FILE"
+            export GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE"
+
+            if [ -n "$FIREBASE_DATABASE_ID_DEV" ]; then
+              node -e '
+                const fs = require("fs");
+                const cfg = { firestore: { database: process.env.FIREBASE_DATABASE_ID_DEV, rules: "firestore.rules" } };
+                fs.writeFileSync("firebase.json", JSON.stringify(cfg, null, 2));
+              '
+            fi
+
+            npx --yes firebase-tools deploy \
+              --only firestore:rules \
+              --project "$FIREBASE_PROJECT_ID_DEV" \
+              --non-interactive
+            rm -f "$SA_FILE"
+          else
+            echo "::notice::FIREBASE_PROJECT_ID_DEV / FIREBASE_SERVICE_ACCOUNT_DEV no configurados en Environment development; deploy de reglas omitido."
+          fi
+
+      - name: Cleanup temporary Firebase DEV credentials
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/firebase-sa-dev.json"
+
+      - name: Trigger Render DEV Deploy for exact commit SHA
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_DEV_SERVICE_ID: ${{ secrets.RENDER_DEV_SERVICE_ID }}
+          RENDER_DEV_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEV_DEPLOY_HOOK_URL }}
+          TARGET_SHA: ${{ needs.validate.outputs.target_sha }}
+        run: |
+          echo "Deploying commit ${TARGET_SHA} to Render DEV..."
+
+          if [ -n "$RENDER_API_KEY" ] && [ -n "$RENDER_DEV_SERVICE_ID" ]; then
+            curl --fail-with-body -sS -X POST \
+              "https://api.render.com/v1/services/${RENDER_DEV_SERVICE_ID}/deploys" \
+              -H "Authorization: Bearer ${RENDER_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "{\"commitId\":\"${TARGET_SHA}\"}"
+          elif [ -n "$RENDER_DEV_DEPLOY_HOOK_URL" ]; then
+            if [[ "$RENDER_DEV_DEPLOY_HOOK_URL" == *"?"* ]]; then
+              HOOK_URL="${RENDER_DEV_DEPLOY_HOOK_URL}&ref=${TARGET_SHA}"
+            else
+              HOOK_URL="${RENDER_DEV_DEPLOY_HOOK_URL}?ref=${TARGET_SHA}"
+            fi
+            curl --fail-with-body -sS -X POST "${HOOK_URL}"
+          else
+            echo "::notice::Configura RENDER_API_KEY + RENDER_DEV_SERVICE_ID (o RENDER_DEV_DEPLOY_HOOK_URL) en Environment development para desplegar Render DEV."
+          fi
+
+      - name: Verify DEV health endpoint (when DEV_BASE_URL is configured)
+        if: vars.DEV_BASE_URL != ''
+        env:
+          DEV_BASE_URL: ${{ vars.DEV_BASE_URL }}
+        run: |
+          echo "Waiting for Render DEV rollout..."
+          sleep 25
+          curl --fail -sS "${DEV_BASE_URL%/}/api/health"

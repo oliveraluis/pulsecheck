@@ -40,8 +40,10 @@ export function slugifyKey(value: string): string {
 }
 
 const appEnv = normalizeEnv(readEnv('VITE_APP_ENV', 'development'));
-const appName = readEnv('VITE_APP_NAME', 'PulseCheck');
-const saasBaseDomain = readEnv('VITE_SAAS_BASE_DOMAIN', 'pulsecheck.pe').toLowerCase();
+const rawAppName = readEnv('VITE_APP_NAME', 'Kaypi');
+const appName = rawAppName.toLowerCase() === 'pulsecheck' ? 'Kaypi' : rawAppName;
+const rawSaasBaseDomain = readEnv('VITE_SAAS_BASE_DOMAIN', 'kaypi.pe').toLowerCase();
+const saasBaseDomain = rawSaasBaseDomain === 'pulsecheck.pe' ? 'kaypi.pe' : rawSaasBaseDomain;
 const rawSubdomainSuffix = (import.meta.env?.VITE_SUBDOMAIN_SUFFIX as string | undefined)?.trim().toLowerCase();
 const subdomainSuffix =
   rawSubdomainSuffix !== undefined ? rawSubdomainSuffix : appEnv === 'qa' ? '-qa' : '';
@@ -57,7 +59,9 @@ const adminEmails = readCsvEnv('VITE_ADMIN_EMAILS', [
   'antoliveravasquez11@gmail.com',
 ]).map((e) => e.toLowerCase());
 
-const platformOwnerEmail = readEnv('VITE_PLATFORM_OWNER_EMAIL', `owner@${saasBaseDomain}`).toLowerCase();
+const rawPlatformOwnerEmail = readEnv('VITE_PLATFORM_OWNER_EMAIL', `owner@${saasBaseDomain}`).toLowerCase();
+const platformOwnerEmail =
+  rawPlatformOwnerEmail === 'owner@pulsecheck.pe' ? `owner@${saasBaseDomain}` : rawPlatformOwnerEmail;
 const platformOwnerOtp = readEnv('VITE_PLATFORM_OWNER_OTP', '990125');
 const masterAdminEmail = readEnv('VITE_MASTER_ADMIN_EMAIL', `gerente@${tenantDomain}`).toLowerCase();
 const masterAdminOtp = readEnv('VITE_MASTER_ADMIN_OTP', '330927');

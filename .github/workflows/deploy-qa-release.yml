@@ -1,17 +1,12 @@
-name: Deploy QA (release/* branches & QA GitHub Releases)
+name: Deploy QA (Manual on main)
 
 on:
-  push:
-    branches:
-      - 'release/**'
-  release:
-    types: [prereleased, published]
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Branch, tag, or commit SHA to deploy to QA (default: current ref)'
+        description: 'Rama o commit SHA a desplegar en QA (por defecto: main)'
         required: false
-        default: ''
+        default: 'main'
 
 permissions:
   contents: read
@@ -22,30 +17,28 @@ concurrency:
 
 jobs:
   validate:
-    name: Validate QA Release Build
-    # On GitHub Releases, only trigger QA for pre-releases or tags containing "qa"/"rc"
-    if: >-
-      github.event_name != 'release' ||
-      github.event.release.prerelease == true ||
-      contains(github.event.release.tag_name, 'qa') ||
-      contains(github.event.release.tag_name, 'rc')
+    name: Validate QA Build, Rules & ISO Suite
     runs-on: ubuntu-latest
     outputs:
       target_sha: ${{ steps.resolve.outputs.target_sha }}
       release_ref: ${{ steps.resolve.outputs.release_ref }}
     steps:
-      - name: Checkout release ref
+      - name: Checkout QA ref (full history)
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref || github.event.release.tag_name || github.sha }}
+          ref: ${{ inputs.ref || 'main' }}
+          fetch-depth: 0
 
       - name: Resolve target commit SHA
         id: resolve
+        env:
+          INPUT_REF: ${{ inputs.ref }}
         run: |
           TARGET_SHA="$(git rev-parse HEAD)"
+          REF_LABEL="${INPUT_REF:-main}"
           echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
-          echo "release_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Validating QA release ref ${GITHUB_REF_NAME} (${TARGET_SHA})"
+          echo "release_ref=${REF_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "Validating QA manual deploy ref ${REF_LABEL} (${TARGET_SHA})"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -63,6 +56,12 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules
+
+      - name: Run Multi-ISO verification suite
+        run: npm run verify:iso
+
       - name: Build QA bundle
         env:
           VITE_APP_ENV: qa
@@ -70,14 +69,69 @@ jobs:
           VITE_ENABLE_MOCKS: 'false'
         run: npm run build
 
+      - name: Publish QA impact summary (Providers, ARD & ISO)
+        env:
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+          RELEASE_REF: ${{ steps.resolve.outputs.release_ref }}
+        run: |
+          node scripts/analyze-release-impact.mjs \
+            --to "${TARGET_SHA}" \
+            --version "${RELEASE_REF}" \
+            --env qa \
+            --out qa-impact.md
+          cat qa-impact.md >> "$GITHUB_STEP_SUMMARY"
+
   deploy-qa:
-    name: Promote Commit to Render QA
+    name: Promote main Commit to Firebase QA & Render QA
     needs: validate
     runs-on: ubuntu-latest
     environment:
       name: qa
       url: ${{ vars.QA_BASE_URL || 'https://pulsecheck-qa.onrender.com' }}
     steps:
+      - name: Checkout exact QA commit SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.target_sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Deploy Firestore Rules to Firebase QA (when secrets configured)
+        env:
+          FIREBASE_PROJECT_ID_QA: ${{ secrets.FIREBASE_PROJECT_ID_QA }}
+          FIREBASE_SERVICE_ACCOUNT_QA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_QA }}
+          FIREBASE_DATABASE_ID_QA: ${{ secrets.FIREBASE_DATABASE_ID_QA }}
+        run: |
+          if [ -n "$FIREBASE_SERVICE_ACCOUNT_QA" ] && [ -n "$FIREBASE_PROJECT_ID_QA" ]; then
+            SA_FILE="${RUNNER_TEMP}/firebase-sa-qa.json"
+            printf '%s' "$FIREBASE_SERVICE_ACCOUNT_QA" > "$SA_FILE"
+            chmod 600 "$SA_FILE"
+            export GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE"
+
+            if [ -n "$FIREBASE_DATABASE_ID_QA" ]; then
+              node -e '
+                const fs = require("fs");
+                const cfg = { firestore: { database: process.env.FIREBASE_DATABASE_ID_QA, rules: "firestore.rules" } };
+                fs.writeFileSync("firebase.json", JSON.stringify(cfg, null, 2));
+              '
+            fi
+
+            npx --yes firebase-tools deploy \
+              --only firestore:rules \
+              --project "$FIREBASE_PROJECT_ID_QA" \
+              --non-interactive
+            rm -f "$SA_FILE"
+          else
+            echo "::notice::FIREBASE_PROJECT_ID_QA / FIREBASE_SERVICE_ACCOUNT_QA no configurados en Environment qa; deploy automático de reglas omitido."
+          fi
+
+      - name: Cleanup temporary Firebase QA credentials
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/firebase-sa-qa.json"
+
       - name: Trigger Render QA Deploy for exact commit SHA
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
@@ -89,15 +143,6 @@ jobs:
           echo "Deploying commit ${TARGET_SHA} (${RELEASE_REF}) to Render QA..."
 
           if [ -n "$RENDER_API_KEY" ] && [ -n "$RENDER_QA_SERVICE_ID" ]; then
-            if [[ "$RELEASE_REF" == release/* ]]; then
-              echo "Updating Render QA active branch -> ${RELEASE_REF}..."
-              curl --fail-with-body -sS -X PATCH \
-                "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}" \
-                -H "Authorization: Bearer ${RENDER_API_KEY}" \
-                -H "Content-Type: application/json" \
-                -d "{\"branch\":\"${RELEASE_REF}\"}"
-            fi
-
             curl --fail-with-body -sS -X POST \
               "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}/deploys" \
               -H "Authorization: Bearer ${RENDER_API_KEY}" \
@@ -111,11 +156,10 @@ jobs:
             fi
             curl --fail-with-body -sS -X POST "${HOOK_URL}"
           else
-            echo "ERROR: Configure RENDER_API_KEY + RENDER_QA_SERVICE_ID (or RENDER_QA_DEPLOY_HOOK_URL) in GitHub Secrets."
-            exit 1
+            echo "::notice::QA en configuración gradual — build, firestore.rules, verify:iso y análisis de impacto aprobados. Configura RENDER_API_KEY + RENDER_QA_SERVICE_ID (o RENDER_QA_DEPLOY_HOOK_URL) en GitHub Environment qa cuando crees pulsecheck-qa."
           fi
 
-      - name: Verify QA health endpoint (optional when QA_BASE_URL is configured)
+      - name: Verify QA health endpoint (when QA_BASE_URL is configured)
         if: vars.QA_BASE_URL != ''
         env:
           QA_BASE_URL: ${{ vars.QA_BASE_URL }}

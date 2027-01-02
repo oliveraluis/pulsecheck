@@ -1,10 +1,10 @@
-name: Create Release
+name: Create Production Tag (from main)
 
 on:
   workflow_dispatch:
     inputs:
       version_bump:
-        description: 'Versionado desde package.json (equivalente a build.gradle)'
+        description: 'Incremento SemVer sobre package.json antes de crear el tag vX.Y.Z'
         type: choice
         required: true
         default: use_package_json
@@ -13,13 +13,8 @@ on:
           - patch
           - minor
           - major
-      deploy_to_qa:
-        description: 'Desplegar inmediatamente en Render QA'
-        type: boolean
-        required: true
-        default: true
-      create_github_prerelease:
-        description: 'Crear Pre-Release en GitHub con notas automaticas'
+      create_github_release:
+        description: 'Publicar GitHub Release oficial con notas automáticas'
         type: boolean
         required: true
         default: true
@@ -28,23 +23,18 @@ permissions:
   contents: write
 
 concurrency:
-  group: create-release
+  group: create-prod-tag
   cancel-in-progress: false
 
 jobs:
-  validate-and-create-release:
-    name: Validate Commit & Create release/* Branch
+  tag-from-main:
+    name: Validate main & Create Immutable Tag vX.Y.Z
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-      release_branch: ${{ steps.version.outputs.release_branch }}
-      target_sha: ${{ steps.push_branch.outputs.target_sha }}
-      qa_tag: ${{ steps.version.outputs.qa_tag }}
     steps:
       - name: Verify run starts from main
         if: github.ref != 'refs/heads/main'
         run: |
-          echo "ERROR: Ejecuta 'Create Release' desde la rama main (rama actual: ${GITHUB_REF})."
+          echo "ERROR: Ejecuta este workflow desde la rama main (QA validado). Rama actual: ${GITHUB_REF}"
           exit 1
 
       - name: Checkout main (full history)
@@ -57,14 +47,14 @@ jobs:
         with:
           node-version: 22
 
-      - name: Resolve & validate version from package.json
+      - name: Resolve & validate SemVer version
         id: version
         env:
           VERSION_BUMP: ${{ inputs.version_bump }}
         run: |
           CURRENT_VERSION=$(node -p "require('./package.json').version")
           if ! [[ "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "ERROR: La version en package.json ('$CURRENT_VERSION') debe seguir SemVer X.Y.Z (ej. 1.0.0)."
+            echo "ERROR: package.json version ('$CURRENT_VERSION') debe seguir formato SemVer X.Y.Z."
             exit 1
           fi
 
@@ -75,18 +65,14 @@ jobs:
             NEXT_VERSION="$CURRENT_VERSION"
           fi
 
-          RELEASE_BRANCH="release/${NEXT_VERSION}"
-          QA_TAG="v${NEXT_VERSION}-qa.${GITHUB_RUN_NUMBER}"
-
-          if git ls-remote --exit-code --heads origin "$RELEASE_BRANCH" >/dev/null 2>&1; then
-            echo "ERROR: La rama '${RELEASE_BRANCH}' ya existe en origin. Sube la version en package.json o elige bump patch/minor/major."
+          PROD_TAG="v${NEXT_VERSION}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${PROD_TAG}" >/dev/null 2>&1; then
+            echo "ERROR: El tag '${PROD_TAG}' ya existe en origin. Elige patch/minor/major."
             exit 1
           fi
 
           echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "release_branch=${RELEASE_BRANCH}" >> "$GITHUB_OUTPUT"
-          echo "qa_tag=${QA_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Version validada: ${NEXT_VERSION} -> rama ${RELEASE_BRANCH}"
+          echo "prod_tag=${PROD_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         run: |
@@ -96,107 +82,50 @@ jobs:
             npm install --include=dev
           fi
 
-      - name: Validate commit (TypeScript typecheck)
+      - name: TypeScript typecheck
         run: npm run lint
 
-      - name: Validate QA production build
+      - name: Lint Firestore security rules
+        run: npx eslint firestore.rules
+
+      - name: Run Multi-ISO verification suite
+        run: npm run verify:iso
+
+      - name: Build Production bundle verification
         env:
-          VITE_APP_ENV: qa
-          VITE_SUBDOMAIN_SUFFIX: -qa
+          VITE_APP_ENV: production
+          VITE_SUBDOMAIN_SUFFIX: ""
           VITE_ENABLE_MOCKS: 'false'
-          APP_RELEASE_TAG: v${{ steps.version.outputs.version }}
         run: npm run build
 
-      - name: Create and push release branch
-        id: push_branch
+      - name: Commit version bump (if requested) & push immutable tag
         env:
-          RELEASE_BRANCH: ${{ steps.version.outputs.release_branch }}
+          PROD_TAG: ${{ steps.version.outputs.prod_tag }}
           NEXT_VERSION: ${{ steps.version.outputs.version }}
           VERSION_BUMP: ${{ inputs.version_bump }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git checkout -b "${RELEASE_BRANCH}"
-
           if [ "$VERSION_BUMP" != "use_package_json" ]; then
             git add package.json
             if [ -f package-lock.json ]; then
               git add package-lock.json
             fi
-            git commit -m "chore(release): prepare ${RELEASE_BRANCH} (v${NEXT_VERSION})"
+            git commit -m "chore(release): prepare ${PROD_TAG}"
+            git push origin main
           fi
 
-          TARGET_SHA="$(git rev-parse HEAD)"
-          git push -u origin "${RELEASE_BRANCH}"
+          git tag -a "${PROD_TAG}" -m "Kaypi Production Release ${PROD_TAG}"
+          git push origin "${PROD_TAG}"
+          echo "Tag ${PROD_TAG} publicado. Dispara manualmente deploy-prod-tag.yml si usaste GITHUB_TOKEN o verifica la ejecución automática."
 
-          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
-          echo "Rama ${RELEASE_BRANCH} creada en commit ${TARGET_SHA}"
-
-      - name: Create GitHub QA Pre-Release (optional)
-        if: inputs.create_github_prerelease == true
+      - name: Create GitHub Release (optional)
+        if: inputs.create_github_release == true
         env:
           GH_TOKEN: ${{ github.token }}
-          QA_TAG: ${{ steps.version.outputs.qa_tag }}
-          RELEASE_BRANCH: ${{ steps.version.outputs.release_branch }}
-          NEXT_VERSION: ${{ steps.version.outputs.version }}
+          PROD_TAG: ${{ steps.version.outputs.prod_tag }}
         run: |
-          gh release create "${QA_TAG}" \
-            --target "${RELEASE_BRANCH}" \
-            --title "QA Release ${NEXT_VERSION} (${QA_TAG})" \
-            --prerelease \
+          gh release create "${PROD_TAG}" \
+            --title "Kaypi ${PROD_TAG}" \
             --generate-notes
-
-  deploy-qa:
-    name: Deploy Release to Render QA
-    needs: validate-and-create-release
-    if: inputs.deploy_to_qa == true
-    runs-on: ubuntu-latest
-    environment:
-      name: qa
-      url: ${{ vars.QA_BASE_URL || 'https://pulsecheck-qa.onrender.com' }}
-    steps:
-      - name: Trigger Render QA Deploy for exact release commit SHA
-        env:
-          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
-          RENDER_QA_SERVICE_ID: ${{ secrets.RENDER_QA_SERVICE_ID }}
-          RENDER_QA_DEPLOY_HOOK_URL: ${{ secrets.RENDER_QA_DEPLOY_HOOK_URL }}
-          TARGET_SHA: ${{ needs.validate-and-create-release.outputs.target_sha }}
-          RELEASE_BRANCH: ${{ needs.validate-and-create-release.outputs.release_branch }}
-        run: |
-          echo "Desplegando ${RELEASE_BRANCH} (${TARGET_SHA}) en Render QA..."
-
-          if [ -n "$RENDER_API_KEY" ] && [ -n "$RENDER_QA_SERVICE_ID" ]; then
-            echo "Actualizando rama activa de Render QA -> ${RELEASE_BRANCH}..."
-            curl --fail-with-body -sS -X PATCH \
-              "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}" \
-              -H "Authorization: Bearer ${RENDER_API_KEY}" \
-              -H "Content-Type: application/json" \
-              -d "{\"branch\":\"${RELEASE_BRANCH}\"}"
-
-            echo "Disparando despliegue de commit exacto ${TARGET_SHA}..."
-            curl --fail-with-body -sS -X POST \
-              "https://api.render.com/v1/services/${RENDER_QA_SERVICE_ID}/deploys" \
-              -H "Authorization: Bearer ${RENDER_API_KEY}" \
-              -H "Content-Type: application/json" \
-              -d "{\"commitId\":\"${TARGET_SHA}\"}"
-          elif [ -n "$RENDER_QA_DEPLOY_HOOK_URL" ]; then
-            if [[ "$RENDER_QA_DEPLOY_HOOK_URL" == *"?"* ]]; then
-              HOOK_URL="${RENDER_QA_DEPLOY_HOOK_URL}&ref=${TARGET_SHA}"
-            else
-              HOOK_URL="${RENDER_QA_DEPLOY_HOOK_URL}?ref=${TARGET_SHA}"
-            fi
-            curl --fail-with-body -sS -X POST "${HOOK_URL}"
-          else
-            echo "ERROR: Configura RENDER_API_KEY + RENDER_QA_SERVICE_ID (recomendado para ramas release/* dinámicas) o RENDER_QA_DEPLOY_HOOK_URL en GitHub Secrets."
-            exit 1
-          fi
-
-      - name: Verify QA health endpoint (optional)
-        if: vars.QA_BASE_URL != ''
-        env:
-          QA_BASE_URL: ${{ vars.QA_BASE_URL }}
-        run: |
-          echo "Esperando arranque de Render QA..."
-          sleep 25
-          curl --fail -sS "${QA_BASE_URL%/}/api/health"

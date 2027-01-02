@@ -23,7 +23,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   }
 
   componentDidCatch(error: Error) {
-    console.error('PulseCheck ErrorBoundary:', error);
+    console.error('Kaypi ErrorBoundary:', error);
   }
 
   render() {
@@ -46,7 +46,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
               className="mt-5 inline-flex items-center gap-2 rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2 text-sm font-medium text-white dark:text-[#1D2125] hover:opacity-95 transition"
             >
               <RotateCcw className="h-4 w-4" />
-              Recargar PulseCheck
+              Recargar Kaypi
             </button>
           </div>
         </div>

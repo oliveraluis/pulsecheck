@@ -1,10 +1,14 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  CalendarDays,
   CheckCircle2,
+  ClipboardCheck,
   Eye,
   FileImage,
   Plus,
   Receipt,
+  ShieldCheck,
   Upload,
   X,
   XCircle,
@@ -20,14 +24,19 @@ import {
   PAYMENT_METHOD_LABELS,
   SAAS_PLANS,
   SAAS_PLAN_ORDER,
+  computeCoverageEndDate,
   formatPenFromUsd,
+  formatPeriodRangeLabel,
   formatUsdExact,
   planPriceUsd,
+  todayIsoDateLocal,
+  type SaasPlanSpec,
 } from '../lib/saasPlans';
 import type {
   BillingCycle,
   ConsultoraTenant,
   PaymentMethod,
+  PaymentReviewOutcome,
   PaymentStatus,
   SaasPlan,
   TenantPayment,
@@ -38,6 +47,8 @@ export interface NewPaymentInput {
   plan: SaasPlan;
   billingCycle: BillingCycle;
   periodLabel: string;
+  periodStartIso?: string;
+  periodEndIso?: string;
   consultantCount?: number;
   amountUsd: number;
   exchangeRate: number;
@@ -54,17 +65,27 @@ interface BackofficePaymentsTabProps {
   tenants: ConsultoraTenant[];
   payments: TenantPayment[];
   exchangeRate: number;
+  effectivePlans?: Record<SaasPlan, SaasPlanSpec>;
   defaultTenantId?: string;
+  isSupportMode?: boolean;
   onCreatePayment: (input: NewPaymentInput) => Promise<void>;
-  onUpdatePaymentStatus: (paymentId: string, status: Exclude<PaymentStatus, 'pendiente_verificacion'>) => Promise<void>;
+  onReviewPayment?: (
+    paymentId: string,
+    outcome: PaymentReviewOutcome,
+    reviewNote: string
+  ) => Promise<void>;
+  onUpdatePaymentStatus: (paymentId: string, status: 'verificado' | 'rechazado') => Promise<void>;
 }
 
 export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
   tenants,
   payments,
   exchangeRate,
+  effectivePlans = SAAS_PLANS,
   defaultTenantId,
+  isSupportMode = false,
   onCreatePayment,
+  onReviewPayment,
   onUpdatePaymentStatus,
 }) => {
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -72,14 +93,22 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
   const [filter, setFilter] = useState<'todos' | PaymentStatus>('todos');
   const [previewPayment, setPreviewPayment] = useState<TenantPayment | null>(null);
 
+  // Support review modal state
+  const [reviewingPayment, setReviewingPayment] = useState<TenantPayment | null>(null);
+  const [reviewOutcome, setReviewOutcome] = useState<PaymentReviewOutcome>('conforme');
+  const [reviewNote, setReviewNote] = useState('');
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewError, setReviewError] = useState('');
+
   const [tenantId, setTenantId] = useState<string>(defaultTenantId || tenants[0]?.id || '');
   const [plan, setPlan] = useState<SaasPlan>('starter');
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('mensual');
   const [corpSeats, setCorpSeats] = useState<number>(CORPORATIVO_DEFAULT_SEATS);
-  const [periodLabel, setPeriodLabel] = useState<string>(() =>
-    new Date().toLocaleDateString('es-PE', { month: 'long', year: 'numeric' })
+  const [periodStartIso, setPeriodStartIso] = useState<string>(() => todayIsoDateLocal());
+  const [periodEndIso, setPeriodEndIso] = useState<string>(() =>
+    computeCoverageEndDate(todayIsoDateLocal(), 'mensual')
   );
-  const [amountUsd, setAmountUsd] = useState<string>(String(SAAS_PLANS.starter.monthlyFeeUsd));
+  const [amountUsd, setAmountUsd] = useState<string>(String(effectivePlans.starter.monthlyFeeUsd));
   const [method, setMethod] = useState<PaymentMethod>('transferencia');
   const [operationNumber, setOperationNumber] = useState('');
   const [notes, setNotes] = useState('');
@@ -99,12 +128,21 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
   ) => {
     setPlan(nextPlan);
     setBillingCycle(nextCycle);
+    setPeriodEndIso(computeCoverageEndDate(periodStartIso, nextCycle));
     const suggested = planPriceUsd(
       nextPlan,
       nextCycle,
-      nextPlan === 'corporativo' ? nextSeats : undefined
+      nextPlan === 'corporativo' ? nextSeats : undefined,
+      effectivePlans
     );
     setAmountUsd(String(suggested));
+  };
+
+  const handleStartDateChange = (nextStart: string) => {
+    setPeriodStartIso(nextStart);
+    if (nextStart) {
+      setPeriodEndIso(computeCoverageEndDate(nextStart, billingCycle));
+    }
   };
 
   const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -140,10 +178,20 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
       setFormError('Ingresa un monto válido en USD.');
       return;
     }
+    if (!periodStartIso || !periodEndIso) {
+      setFormError('Selecciona las fechas de inicio y fin del período cubierto.');
+      return;
+    }
+    if (periodEndIso < periodStartIso) {
+      setFormError('La fecha de fin del período debe ser igual o posterior a la fecha de inicio.');
+      return;
+    }
     if (operationNumber.trim().length < 2) {
       setFormError('Ingresa el número de operación o referencia.');
       return;
     }
+
+    const formattedRange = formatPeriodRangeLabel(periodStartIso, periodEndIso) || 'Periodo actual';
 
     setSaving(true);
     try {
@@ -151,11 +199,13 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
         tenantId,
         plan,
         billingCycle,
-        periodLabel: periodLabel.trim() || 'Periodo actual',
+        periodLabel: formattedRange,
+        periodStartIso,
+        periodEndIso,
         consultantCount:
           plan === 'corporativo'
             ? Math.max(CORPORATIVO_BASE_SEATS + 1, corpSeats)
-            : SAAS_PLANS[plan].maxConsultants,
+            : effectivePlans[plan].maxConsultants,
         amountUsd: parsedUsd,
         exchangeRate,
         method,
@@ -164,7 +214,7 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
         receiptDataUrl: receiptDataUrl || undefined,
         receiptFileName: receiptFileName || undefined,
         receiptSizeKb: receiptSizeKb || undefined,
-        verifyImmediately,
+        verifyImmediately: isSupportMode ? false : verifyImmediately,
       });
       setOperationNumber('');
       setNotes('');
@@ -174,6 +224,9 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
       setVerifyImmediately(false);
       setShowForm(false);
     } catch (err) {
+      if (err instanceof Error && err.message === 'STEP_UP_CANCELLED') {
+        return;
+      }
       setFormError(err instanceof Error ? err.message : 'No se pudo registrar el pago.');
     } finally {
       setSaving(false);
@@ -185,9 +238,40 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
       .filter((p) => p.status === 'verificado')
       .reduce((sum, p) => sum + Number(p.amountUsd || 0), 0);
     const pendingCount = payments.filter((p) => p.status === 'pendiente_verificacion').length;
+    const reviewedCount = payments.filter((p) => p.status === 'revisado_soporte').length;
     const withReceipt = payments.filter((p) => isSafeReceiptDataUrl(p.receiptDataUrl)).length;
-    return { verifiedUsd, pendingCount, withReceipt };
+    return { verifiedUsd, pendingCount, reviewedCount, withReceipt };
   }, [payments]);
+
+  const handleOpenSupportReview = (p: TenantPayment) => {
+    setReviewingPayment(p);
+    setReviewOutcome(p.reviewOutcome || 'conforme');
+    setReviewNote(p.reviewNote || '');
+    setReviewError('');
+  };
+
+  const handleSubmitSupportReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviewingPayment || !onReviewPayment) return;
+    if (reviewNote.trim().length < 6) {
+      setReviewError('Escribe una nota breve de revisión (mínimo 6 caracteres) para el Admin Maestro.');
+      return;
+    }
+    setReviewBusy(true);
+    setReviewError('');
+    try {
+      await onReviewPayment(reviewingPayment.id, reviewOutcome, reviewNote.trim());
+      setReviewingPayment(null);
+      setReviewNote('');
+    } catch (err) {
+      if (err instanceof Error && err.message === 'STEP_UP_CANCELLED') {
+        return;
+      }
+      setReviewError(err instanceof Error ? err.message : 'No se pudo registrar la revisión.');
+    } finally {
+      setReviewBusy(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     if (filter === 'todos') return payments;
@@ -198,8 +282,17 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
 
   return (
     <div className="space-y-6">
+      {isSupportMode && (
+        <div className="rounded-xl border border-[#0052CC]/25 dark:border-[#579DFF]/35 bg-[#0052CC]/5 dark:bg-[#579DFF]/10 px-4 py-3 flex items-start gap-3">
+          <ShieldCheck className="h-4 w-4 text-[#0052CC] dark:text-[#579DFF] shrink-0 mt-0.5" />
+          <p className="text-xs text-[#172B4D] dark:text-[#E2E8F0] leading-relaxed">
+            <strong>Flujo de doble validación (Soporte → Admin Maestro):</strong> puedes registrar pagos pendientes y marcar comprobantes como <strong>Revisado por Soporte</strong> (con confirmación OTP/Passkey). El dictamen final de activación o rechazo lo emite únicamente el Admin Maestro.
+          </p>
+        </div>
+      )}
+
       {/* Compact Payment Summary */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-4">
           <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Cobros verificados</p>
           <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#00875A] dark:text-[#4BCE97]">
@@ -211,12 +304,22 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
         </div>
 
         <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-4">
-          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Por verificar</p>
+          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Por revisar</p>
           <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#FF991F] dark:text-[#F5CD47]">
             {stats.pendingCount}
           </p>
           <p className="mt-0.5 text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
-            Pendientes de revisión manual
+            Pendientes de revisión inicial
+          </p>
+        </div>
+
+        <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-4">
+          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Revisados por Soporte</p>
+          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#0052CC] dark:text-[#579DFF]">
+            {stats.reviewedCount}
+          </p>
+          <p className="mt-0.5 text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
+            Listos para dictamen final Maestro
           </p>
         </div>
 
@@ -236,11 +339,18 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
 
       {/* Register Payment Button / Form */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 rounded-lg bg-[#EBECF0] dark:bg-[#1D2125] p-1 border border-[#DFE1E6] dark:border-[#38414A]">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-[#EBECF0] dark:bg-[#1D2125] p-1 border border-[#DFE1E6] dark:border-[#38414A]">
           {(
             [
               { id: 'todos', label: 'Todos' },
-              { id: 'pendiente_verificacion', label: 'Por verificar' },
+              { id: 'pendiente_verificacion', label: 'Por revisar' },
+              {
+                id: 'revisado_soporte',
+                label:
+                  stats.reviewedCount > 0
+                    ? `Revisados por Soporte (${stats.reviewedCount})`
+                    : 'Revisados por Soporte',
+              },
               { id: 'verificado', label: 'Verificados' },
               { id: 'rechazado', label: 'Rechazados' },
             ] as const
@@ -407,29 +517,55 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
               />
             </div>
 
-            <div>
-              <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                Período cubierto
+            <div className="sm:col-span-2 lg:col-span-2">
+              <label className="flex items-center gap-1.5 text-xs font-medium text-[#172B4D] dark:text-[#E2E8F0]">
+                <CalendarDays className="h-3.5 w-3.5 text-[#0052CC] dark:text-[#579DFF]" />
+                Período cubierto (inicio y fin) *
               </label>
-              <input
-                type="text"
-                value={periodLabel}
-                onChange={(e) => setPeriodLabel(e.target.value)}
-                placeholder="Ej: Enero 2027"
-                className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs text-[#172B4D] dark:text-[#B6C2CF]"
-              />
+              <div className="mt-1 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <span className="block text-[10px] text-[#5E6C84] dark:text-[#8C9BAB] mb-0.5">
+                    Desde
+                  </span>
+                  <input
+                    type="date"
+                    required
+                    value={periodStartIso}
+                    onChange={(e) => handleStartDateChange(e.target.value)}
+                    className="w-full rounded-lg border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-3 py-2 text-xs font-mono tabular-nums text-[#172B4D] dark:text-[#E2E8F0] min-h-[38px]"
+                  />
+                </div>
+                <div>
+                  <span className="block text-[10px] text-[#5E6C84] dark:text-[#8C9BAB] mb-0.5">
+                    Hasta
+                  </span>
+                  <input
+                    type="date"
+                    required
+                    min={periodStartIso}
+                    value={periodEndIso}
+                    onChange={(e) => setPeriodEndIso(e.target.value)}
+                    className="w-full rounded-lg border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-3 py-2 text-xs font-mono tabular-nums text-[#172B4D] dark:text-[#E2E8F0] min-h-[38px]"
+                  />
+                </div>
+              </div>
+              {periodStartIso && periodEndIso && (
+                <p className="mt-1 text-[11px] font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
+                  Vigencia formateada: {formatPeriodRangeLabel(periodStartIso, periodEndIso)}
+                </p>
+              )}
             </div>
 
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF]">
+            <div>
+              <label className="block text-xs font-medium text-[#172B4D] dark:text-[#E2E8F0]">
                 Notas internas
               </label>
               <input
                 type="text"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
-                placeholder="Ej: Factura emitida, titular de cuenta verificada…"
-                className="mt-1 w-full rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs text-[#172B4D] dark:text-[#B6C2CF]"
+                placeholder="Ej: Factura emitida, cuenta verificada…"
+                className="mt-1 sm:mt-[22px] w-full rounded-lg border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-3 py-2 text-xs text-[#172B4D] dark:text-[#E2E8F0] min-h-[38px]"
               />
             </div>
           </div>
@@ -490,15 +626,21 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
             </div>
           </div>
 
-          <label className="flex items-center gap-2 text-xs text-[#172B4D] dark:text-[#B6C2CF] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={verifyImmediately}
-              onChange={(e) => setVerifyImmediately(e.target.checked)}
-              className="rounded border-[#DFE1E6] dark:border-[#38414A]"
-            />
-            Marcar como verificado de inmediato y activar/renovar el plan de la consultora
-          </label>
+          {!isSupportMode ? (
+            <label className="flex items-center gap-2 text-xs text-[#172B4D] dark:text-[#B6C2CF] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={verifyImmediately}
+                onChange={(e) => setVerifyImmediately(e.target.checked)}
+                className="rounded border-[#DFE1E6] dark:border-[#38414A]"
+              />
+              Marcar como verificado de inmediato y activar/renovar el plan de la consultora
+            </label>
+          ) : (
+            <p className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
+              El pago se guardará como <strong>Por revisar</strong> para que luego puedas emitir tu revisión y el Admin Maestro dé el dictamen final.
+            </p>
+          )}
 
           {formError && (
             <p className="text-xs text-[#DE350B] dark:text-[#F87168]">{formError}</p>
@@ -601,44 +743,94 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
                           </span>
                         )}
                       </td>
-                      <td className="py-3.5 px-4 font-medium whitespace-nowrap">
-                        <span
-                          className={
-                            p.status === 'verificado'
-                              ? 'text-[#00875A] dark:text-[#4BCE97]'
-                              : p.status === 'pendiente_verificacion'
-                                ? 'text-[#FF991F] dark:text-[#F5CD47]'
-                                : 'text-[#DE350B] dark:text-[#F87168]'
-                          }
-                        >
-                          {p.status === 'verificado'
-                            ? 'Verificado'
-                            : p.status === 'pendiente_verificacion'
-                              ? 'Por verificar'
-                              : 'Rechazado'}
-                        </span>
+                      <td className="py-3.5 px-4 font-medium">
+                        <div className="whitespace-nowrap">
+                          <span
+                            className={
+                              p.status === 'verificado'
+                                ? 'text-[#00875A] dark:text-[#4BCE97]'
+                                : p.status === 'revisado_soporte'
+                                  ? 'text-[#0052CC] dark:text-[#579DFF]'
+                                  : p.status === 'pendiente_verificacion'
+                                    ? 'text-[#FF991F] dark:text-[#F5CD47]'
+                                    : 'text-[#DE350B] dark:text-[#F87168]'
+                            }
+                          >
+                            {p.status === 'verificado'
+                              ? 'Verificado (Final)'
+                              : p.status === 'revisado_soporte'
+                                ? p.reviewOutcome === 'observado'
+                                  ? 'Revisado · Con observación'
+                                  : 'Revisado · Conforme'
+                                : p.status === 'pendiente_verificacion'
+                                  ? 'Por revisar'
+                                  : 'Rechazado'}
+                          </span>
+                        </div>
+                        {p.reviewedBy && (
+                          <p className="mt-0.5 text-[10px] font-normal text-[#5E6C84] dark:text-[#8C9BAB] max-w-[230px] truncate" title={p.reviewNote || ''}>
+                            Soporte ({p.reviewedBy}): {p.reviewNote || 'Revisado'}
+                          </p>
+                        )}
                       </td>
-                      <td className="py-3.5 px-5 text-right whitespace-nowrap space-x-2">
-                        {p.status !== 'verificado' && (
-                          <button
-                            type="button"
-                            onClick={() => void onUpdatePaymentStatus(p.id, 'verificado')}
-                            className="inline-flex items-center gap-1 rounded-md border border-[#00875A]/40 px-2.5 py-1 text-[11px] font-medium text-[#00875A] dark:text-[#4BCE97] hover:bg-[#00875A]/5 transition"
-                          >
-                            <CheckCircle2 className="h-3 w-3" />
-                            Verificar
-                          </button>
-                        )}
-                        {p.status === 'pendiente_verificacion' && (
-                          <button
-                            type="button"
-                            onClick={() => void onUpdatePaymentStatus(p.id, 'rechazado')}
-                            className="inline-flex items-center gap-1 text-[11px] text-[#DE350B] dark:text-[#F87168] hover:underline"
-                          >
-                            <XCircle className="h-3 w-3" />
-                            Rechazar
-                          </button>
-                        )}
+                      <td className="py-3.5 px-5 align-middle text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {isSupportMode ? (
+                            <>
+                              {(p.status === 'pendiente_verificacion' || p.status === 'revisado_soporte') &&
+                                onReviewPayment && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenSupportReview(p)}
+                                    className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#0052CC]/35 dark:border-[#579DFF]/40 px-2.5 py-1.5 text-[11px] font-medium text-[#0052CC] dark:text-[#579DFF] hover:bg-[#0052CC]/8 transition min-h-[30px]"
+                                  >
+                                    <ClipboardCheck className="h-3.5 w-3.5 shrink-0" />
+                                    {p.status === 'revisado_soporte' ? 'Actualizar revisión' : 'Revisar pago'}
+                                  </button>
+                                )}
+                              {p.status === 'verificado' && (
+                                <span className="text-[11px] text-[#00875A] dark:text-[#4BCE97] font-mono">
+                                  Dictamen aprobado
+                                </span>
+                              )}
+                              {p.status === 'rechazado' && (
+                                <span className="text-[11px] text-[#DE350B] dark:text-[#F87168] font-mono">
+                                  Dictamen rechazado
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              {p.status !== 'verificado' && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onUpdatePaymentStatus(p.id, 'verificado')}
+                                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#00875A]/40 px-2.5 py-1.5 text-[11px] font-medium text-[#00875A] dark:text-[#4BCE97] hover:bg-[#00875A]/8 transition min-h-[30px]"
+                                >
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                                  {p.status === 'revisado_soporte' ? 'Dictamen: Aprobar' : 'Verificar'}
+                                </button>
+                              )}
+                              {(p.status === 'pendiente_verificacion' || p.status === 'revisado_soporte') && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onUpdatePaymentStatus(p.id, 'rechazado')}
+                                  className="inline-flex items-center justify-center gap-1 rounded-lg border border-[#DE350B]/30 px-2.5 py-1.5 text-[11px] font-medium text-[#DE350B] dark:text-[#F87168] hover:bg-[#DE350B]/8 transition min-h-[30px]"
+                                >
+                                  <XCircle className="h-3.5 w-3.5 shrink-0" />
+                                  Rechazar
+                                </button>
+                              )}
+                              {p.status === 'verificado' && (
+                                <span className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB] font-mono tabular-nums">
+                                  {p.verifiedAtIso
+                                    ? formatPeriodRangeLabel(p.verifiedAtIso.slice(0, 10)).replace(/^Desde\s+/, '')
+                                    : 'Confirmado'}
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -684,7 +876,7 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
               />
             </div>
             <div className="px-5 py-3 flex items-center justify-end gap-2 border-t border-[#DFE1E6] dark:border-[#38414A]">
-              {previewPayment.status !== 'verificado' && (
+              {!isSupportMode && previewPayment.status !== 'verificado' && (
                 <button
                   type="button"
                   onClick={() => {
@@ -693,9 +885,25 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
                   }}
                   className="rounded-md bg-[#00875A] px-3.5 py-2 text-xs font-semibold text-white"
                 >
-                  Aprobar y activar plan
+                  Dictamen final: Aprobar y activar plan
                 </button>
               )}
+              {isSupportMode &&
+                (previewPayment.status === 'pendiente_verificacion' ||
+                  previewPayment.status === 'revisado_soporte') &&
+                onReviewPayment && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = previewPayment;
+                      setPreviewPayment(null);
+                      handleOpenSupportReview(target);
+                    }}
+                    className="rounded-md bg-[#0052CC] dark:bg-[#579DFF] px-3.5 py-2 text-xs font-semibold text-white dark:text-[#1D2125]"
+                  >
+                    Emitir revisión de Soporte
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={() => setPreviewPayment(null)}
@@ -705,6 +913,121 @@ export const BackofficePaymentsTab: React.FC<BackofficePaymentsTabProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Support Payment Review Modal (Maker step — requires OTP/Passkey step-up) */}
+      {reviewingPayment && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Revisión de pago por Soporte"
+        >
+          <form
+            onSubmit={handleSubmitSupportReview}
+            className="w-full max-w-lg rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-[#172B4D] dark:text-[#F1F5F9]">
+                  Revisión de pago · {reviewingPayment.tenantName}
+                </h3>
+                <p className="mt-0.5 text-[11px] font-mono text-[#5E6C84] dark:text-[#8C9BAB]">
+                  Op. {reviewingPayment.operationNumber} · {formatUsdExact(reviewingPayment.amountUsd)} · {reviewingPayment.periodLabel}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewingPayment(null)}
+                className="p-1 rounded-md text-[#5E6C84] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setReviewOutcome('conforme')}
+                className={`rounded-xl border p-3 text-left transition ${
+                  reviewOutcome === 'conforme'
+                    ? 'border-[#00875A] bg-[#E3FCEF]/60 dark:bg-[#1C3329]/50'
+                    : 'border-[#E4E6EB] dark:border-[#38414A]'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#006644] dark:text-[#4BCE97]">
+                  <CheckCircle2 className="h-4 w-4" />
+                  Conforme
+                </div>
+                <p className="mt-1 text-[11px] text-[#5E6C84] dark:text-[#9FADBC]">
+                  Monto, operación y voucher coinciden. Listo para aprobación final.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setReviewOutcome('observado')}
+                className={`rounded-xl border p-3 text-left transition ${
+                  reviewOutcome === 'observado'
+                    ? 'border-[#FF991F] bg-[#FFF7E6] dark:bg-[#332B1A]/60'
+                    : 'border-[#E4E6EB] dark:border-[#38414A]'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#B26A00] dark:text-[#F5CD47]">
+                  <AlertTriangle className="h-4 w-4" />
+                  Con observación
+                </div>
+                <p className="mt-1 text-[11px] text-[#5E6C84] dark:text-[#9FADBC]">
+                  Diferencia de monto, voucher ilegible o requiere validación extra.
+                </p>
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#172B4D] dark:text-[#E2E8F0]">
+                Nota de revisión para el Admin Maestro *
+              </label>
+              <textarea
+                rows={3}
+                required
+                value={reviewNote}
+                onChange={(e) => {
+                  setReviewNote(e.target.value);
+                  setReviewError('');
+                }}
+                placeholder="Ej: Comprobante BCP verificado por $99.00 USD, operación coincide con abono en cuenta."
+                className="mt-1 w-full rounded-lg border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-3 py-2 text-xs text-[#172B4D] dark:text-[#F1F5F9]"
+              />
+            </div>
+
+            <p className="text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
+              Al continuar se solicitará confirmación mediante <strong>código OTP o Passkey</strong>. Este paso registra tu revisión sin activar todavía el plan de la consultora.
+            </p>
+
+            {reviewError && (
+              <p className="text-xs text-[#DE350B] dark:text-[#F87168] font-medium">{reviewError}</p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={reviewBusy}
+                onClick={() => setReviewingPayment(null)}
+                className="rounded-lg border border-[#DFE1E6] dark:border-[#38414A] px-3.5 py-2 text-xs font-medium text-[#5E6C84] dark:text-[#9FADBC]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={reviewBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#0052CC] dark:bg-[#579DFF] px-4 py-2 text-xs font-semibold text-white dark:text-[#1D2125] disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                {reviewBusy ? 'Confirmando…' : 'Confirmar revisión (OTP / Passkey)'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

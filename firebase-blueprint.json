@@ -113,24 +113,20 @@
     },
     "EmployeeRecord": {
       "title": "EmployeeRecord",
-      "description": "Padrón de colaboradores registrado exclusivamente por RR.HH. o proveedor (PII aislada, solo acceso Admin).",
+      "description": "Padrón de colaboradores registrado exclusivamente por RR.HH. o proveedor (solo PII cifrada AES-256-GCM, enmascarada y blind-index, cero texto plano).",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "tenantId": { "type": "string", "maxLength": 80 },
         "anonymizedId": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "dni": { "type": "string", "minLength": 6, "maxLength": 20 },
         "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "email": { "type": "string", "minLength": 5, "maxLength": 120 },
-        "phone": { "type": "string", "minLength": 6, "maxLength": 30 },
-        "birthDate": { "type": "string", "maxLength": 20 },
-        "dniEnc": { "type": "string", "maxLength": 400 },
-        "emailEnc": { "type": "string", "maxLength": 400 },
-        "phoneEnc": { "type": "string", "maxLength": 400 },
+        "dniEnc": { "type": "string", "minLength": 12, "maxLength": 400 },
+        "emailEnc": { "type": "string", "minLength": 12, "maxLength": 400 },
+        "phoneEnc": { "type": "string", "minLength": 12, "maxLength": 400 },
         "birthDateEnc": { "type": "string", "maxLength": 400 },
-        "dniMasked": { "type": "string", "maxLength": 40 },
-        "emailMasked": { "type": "string", "maxLength": 120 },
-        "phoneMasked": { "type": "string", "maxLength": 40 },
+        "dniMasked": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "emailMasked": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "phoneMasked": { "type": "string", "minLength": 4, "maxLength": 40 },
         "birthDateMasked": { "type": "string", "maxLength": 40 },
         "dniHash": { "type": "string", "maxLength": 128 },
         "emailHash": { "type": "string", "maxLength": 128 },
@@ -142,17 +138,21 @@
         "defaultSite": { "type": "string", "maxLength": 120 },
         "contractType": { "type": "string", "maxLength": 40 },
         "startDate": { "type": "string", "maxLength": 20 },
+        "chapter": { "type": "string", "maxLength": 80 },
+        "chapterLead": { "type": "string", "maxLength": 100 },
+        "squad": { "type": "string", "maxLength": 100 },
+        "standardDailyHours": { "type": "number" },
         "onboarded": { "type": "boolean" },
         "preferredVerification": { "type": "string", "enum": ["otp", "device"] },
         "status": { "type": "string", "enum": ["pendiente_activacion", "activo", "inactivo"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["ownerUid", "anonymizedId", "dni", "fullName", "email", "phone", "birthDate", "roleTitle", "project", "clientName", "defaultSite", "contractType", "startDate", "onboarded", "preferredVerification", "status", "createdAt", "updatedAt"]
+      "required": ["ownerUid", "anonymizedId", "fullName", "dniEnc", "emailEnc", "phoneEnc", "dniMasked", "emailMasked", "phoneMasked", "piiEncrypted", "roleTitle", "project", "clientName", "defaultSite", "contractType", "startDate", "onboarded", "preferredVerification", "status", "createdAt", "updatedAt"]
     },
     "ConsultoraTenant": {
       "title": "ConsultoraTenant",
-      "description": "Consultora SaaS multi-tenant con subdominio, clientes finales, plan comercial y contacto cifrado del gerente.",
+      "description": "Consultora SaaS multi-tenant con subdominio, clientes finales, plan comercial y contactos cifrados (gerente, RR.HH. y líderes).",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -179,6 +179,9 @@
         "managerEmailEnc": { "type": "string", "maxLength": 400 },
         "managerPhoneEnc": { "type": "string", "maxLength": 400 },
         "hrEmail": { "type": "string", "maxLength": 120 },
+        "hrEmailMasked": { "type": "string", "maxLength": 120 },
+        "hrEmailEnc": { "type": "string", "maxLength": 400 },
+        "hrEmailHash": { "type": "string", "maxLength": 128 },
         "staffAccounts": {
           "type": "array",
           "items": {
@@ -187,14 +190,20 @@
               "id": { "type": "string", "maxLength": 80 },
               "role": { "type": "string", "enum": ["rrhh", "lider"] },
               "fullName": { "type": "string", "maxLength": 120 },
-              "email": { "type": "string", "maxLength": 120 },
-              "phone": { "type": "string", "maxLength": 30 },
+              "emailMasked": { "type": "string", "maxLength": 120 },
+              "emailEnc": { "type": "string", "maxLength": 400 },
+              "emailHash": { "type": "string", "maxLength": 128 },
+              "phoneMasked": { "type": "string", "maxLength": 40 },
+              "phoneEnc": { "type": "string", "maxLength": 400 },
+              "phoneHash": { "type": "string", "maxLength": 128 },
               "status": { "type": "string", "enum": ["activo", "inactivo"] },
               "createdBy": { "type": "string", "maxLength": 120 },
               "createdAtIso": { "type": "string", "maxLength": 40 }
             }
           }
         },
+        "hrOnboarded": { "type": "boolean" },
+        "contract": { "type": "object", "description": "Contrato de Prestación de Servicio SaaS y Confidencialidad (NDA) con firma electrónica OTP y hash SHA-256." },
         "createdAtIso": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -210,7 +219,9 @@
         "tenantName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "plan": { "type": "string", "enum": ["freemium", "starter", "growth", "enterprise", "corporativo"] },
         "billingCycle": { "type": "string", "enum": ["mensual", "anual"] },
-        "periodLabel": { "type": "string", "maxLength": 60 },
+        "periodLabel": { "type": "string", "maxLength": 80 },
+        "periodStartIso": { "type": "string", "maxLength": 20 },
+        "periodEndIso": { "type": "string", "maxLength": 20 },
         "consultantCount": { "type": "number" },
         "amountUsd": { "type": "number" },
         "exchangeRate": { "type": "number" },
@@ -222,9 +233,15 @@
         "receiptDataUrl": { "type": "string", "maxLength": 480000 },
         "receiptFileName": { "type": "string", "maxLength": 100 },
         "receiptSizeKb": { "type": "number" },
-        "status": { "type": "string", "enum": ["pendiente_verificacion", "verificado", "rechazado"] },
+        "status": { "type": "string", "enum": ["pendiente_verificacion", "revisado_soporte", "verificado", "rechazado"] },
+        "reviewedBy": { "type": "string", "maxLength": 120 },
+        "reviewedAtIso": { "type": "string", "maxLength": 40 },
+        "reviewOutcome": { "type": "string", "enum": ["conforme", "observado"] },
+        "reviewNote": { "type": "string", "maxLength": 300 },
+        "reviewAuthMethod": { "type": "string", "maxLength": 40 },
         "verifiedBy": { "type": "string", "maxLength": 100 },
         "verifiedAtIso": { "type": "string", "maxLength": 40 },
+        "finalAuthMethod": { "type": "string", "maxLength": 40 },
         "createdAtIso": { "type": "string", "maxLength": 40 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -239,7 +256,7 @@
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 80 },
         "tenantSlug": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-z0-9\\-]+$" },
         "tenantName": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "role": { "type": "string", "enum": ["master", "rrhh", "lider_pm", "employee"] },
+        "role": { "type": "string", "enum": ["master", "rrhh", "lider_pm", "employee", "platform_support"] },
         "status": { "type": "string", "enum": ["pendiente_activacion", "activo", "inactivo"] },
         "displayName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "anonymizedId": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -255,6 +272,11 @@
         "squad": { "type": "string", "maxLength": 100 },
         "standardDailyHours": { "type": "number" },
         "onboarded": { "type": "boolean" },
+        "memberships": {
+          "type": "array",
+          "description": "Lista acotada (máximo 10) de consultoras donde participa el mismo identificador (DNI o teléfono).",
+          "items": { "type": "object" }
+        },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerUid", "tenantId", "tenantSlug", "tenantName", "role", "status", "displayName", "anonymizedId", "emailMasked", "updatedAt"]
@@ -274,6 +296,129 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerUid", "tenantId", "slug", "name", "headquarters", "status", "domains", "updatedAt"]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Configuración maestra global del SaaS Kaypi (tipo de cambio, IGV, modalidades base y personalizaciones de planes comerciales).",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "exchangeRate": { "type": "number" },
+        "igvRatePercent": { "type": "number" },
+        "defaultTrialDays": { "type": "number" },
+        "defaultSiteOptions": { "type": "array", "items": { "type": "string", "maxLength": 80 } },
+        "planOverrides": { "type": "object" },
+        "legalProvider": { "type": "object", "description": "Datos legales del titular/proveedor Kaypi usados en contratos SaaS + NDA." },
+        "updatedBy": { "type": "string", "maxLength": 120 },
+        "updatedAtIso": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "exchangeRate", "igvRatePercent", "defaultTrialDays", "defaultSiteOptions", "planOverrides", "updatedAt"]
+    },
+    "PlatformAuditLog": {
+      "title": "PlatformAuditLog",
+      "description": "Bitácora maestra estrictamente inmutable de cambios en consultoras, planes comerciales, pagos y configuración global.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestampIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "actorEmail": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["consultora", "plan", "pago", "configuracion", "acceso", "contrato", "soporte", "gobierno", "release"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "targetLabel": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "action": { "type": "string", "minLength": 3, "maxLength": 80 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "changes": { "type": "array", "items": { "type": "object" } },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "timestampIso", "actorEmail", "category", "targetId", "targetLabel", "action", "reason", "changes", "createdAt"]
+    },
+    "PlatformSupportAccount": {
+      "title": "PlatformSupportAccount",
+      "description": "Operador de soporte interno de Kaypi con permiso de consulta y pre-revisión de pagos (sin dictamen final).",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "emailMasked": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "emailEnc": { "type": "string", "maxLength": 400 },
+        "emailHash": { "type": "string", "maxLength": 128 },
+        "phoneMasked": { "type": "string", "maxLength": 40 },
+        "phoneEnc": { "type": "string", "maxLength": 400 },
+        "phoneHash": { "type": "string", "maxLength": 128 },
+        "roleLabel": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["activo", "suspendido"] },
+        "createdBy": { "type": "string", "maxLength": 120 },
+        "createdAtIso": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "fullName", "emailMasked", "roleLabel", "status", "createdBy", "createdAtIso", "updatedAt"]
+    },
+    "IsoControlRecord": {
+      "title": "IsoControlRecord",
+      "description": "Control auditable de cumplimiento Multi-ISO (ISO 27001, ISO 27701, ISO 9001 e ISO 25010) vinculado a identificadores ARD.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "standard": { "type": "string", "enum": ["ISO_27001", "ISO_27701", "ISO_9001", "ISO_25010"] },
+        "code": { "type": "string", "minLength": 2, "maxLength": 30 },
+        "domain": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "title": { "type": "string", "minLength": 4, "maxLength": 180 },
+        "status": { "type": "string", "enum": ["cumple", "en_progreso", "pendiente"] },
+        "evidenceNote": { "type": "string", "maxLength": 400 },
+        "ardIds": { "type": "array", "items": { "type": "string", "maxLength": 20 } },
+        "updatedBy": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "updatedAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "standard", "code", "domain", "title", "status", "evidenceNote", "ardIds", "updatedBy", "updatedAtIso", "updatedAt"]
+    },
+    "ReleaseTicketRecord": {
+      "title": "ReleaseTicketRecord",
+      "description": "Ticket trazable de pase QA -> Producción con ARD impactados, proveedores externos, vínculo a GitHub Issue y plan de rollback.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "releaseVersion": { "type": "string", "minLength": 2, "maxLength": 30 },
+        "title": { "type": "string", "minLength": 4, "maxLength": 160 },
+        "targetEnv": { "type": "string", "enum": ["qa", "production"] },
+        "status": { "type": "string", "enum": ["en_qa", "aprobado_prod", "desplegado_prod", "rollback"] },
+        "ardIds": { "type": "array", "items": { "type": "string", "maxLength": 20 } },
+        "impactedProviders": { "type": "array", "items": { "type": "string", "maxLength": 60 } },
+        "firebaseRulesChanged": { "type": "boolean" },
+        "envVarsChanged": { "type": "boolean" },
+        "githubIssueUrl": { "type": "string", "maxLength": 240 },
+        "summary": { "type": "string", "maxLength": 600 },
+        "rollbackPlan": { "type": "string", "maxLength": 300 },
+        "createdBy": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "updatedAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "releaseVersion", "title", "targetEnv", "status", "ardIds", "impactedProviders", "firebaseRulesChanged", "envVarsChanged", "summary", "rollbackPlan", "createdBy", "createdAtIso", "updatedAtIso", "updatedAt"]
+    },
+    "ArdRecord": {
+      "title": "ArdRecord",
+      "description": "Requerimiento de Arquitectura (ARD-XXX) creado, editado o archivado desde el Backoffice por el Director de Plataforma.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 5, "maxLength": 16, "pattern": "^ARD-[0-9]{3,4}$" },
+        "status": { "type": "string", "enum": ["activo", "archivado"] },
+        "audience": { "type": "string", "enum": ["rrhh", "operaciones", "arquitectura"] },
+        "togafPhase": { "type": "string", "minLength": 3, "maxLength": 60 },
+        "isoStandards": { "type": "array", "items": { "type": "string", "enum": ["ISO_27001", "ISO_27701", "ISO_9001", "ISO_25010"] } },
+        "providers": { "type": "array", "items": { "type": "string", "maxLength": 60 } },
+        "title": { "type": "string", "minLength": 4, "maxLength": 160 },
+        "scenario": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "solution": { "type": "string", "minLength": 4, "maxLength": 600 },
+        "hrBenefit": { "type": "string", "minLength": 4, "maxLength": 400 },
+        "technicalBacking": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "updatedBy": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "updatedAtIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "code", "status", "audience", "togafPhase", "isoStandards", "providers", "title", "scenario", "solution", "hrBenefit", "technicalBacking", "updatedBy", "updatedAtIso", "updatedAt"]
     }
   },
   "firestore": {
@@ -320,6 +465,30 @@
     "/tenantDirectory/{slugId}": {
       "schema": { "$ref": "#/entities/TenantDirectoryEntry" },
       "description": "Directorio mínimo sin PII para resolver portales de consultoras por subdominio."
+    },
+    "/platformConfig/{docId}": {
+      "schema": { "$ref": "#/entities/PlatformConfig" },
+      "description": "Configuración maestra global y planes comerciales editables del Backoffice."
+    },
+    "/platformAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/PlatformAuditLog" },
+      "description": "Bitácora inmutable de trazabilidad del Backoffice maestro."
+    },
+    "/platformStaff/{staffId}": {
+      "schema": { "$ref": "#/entities/PlatformSupportAccount" },
+      "description": "Equipo de Soporte Kaypi autorizado por el Admin Maestro para pre-revisión de pagos y consultas de cartera."
+    },
+    "/isoControls/{controlId}": {
+      "schema": { "$ref": "#/entities/IsoControlRecord" },
+      "description": "Matriz de cumplimiento Multi-ISO (27001, 27701, 9001 y 25010) administrada por el Admin Maestro."
+    },
+    "/releaseTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/ReleaseTicketRecord" },
+      "description": "Registro trazable de pases QA -> Producción, proveedores impactados e identificadores ARD."
+    },
+    "/ardItems/{ardId}": {
+      "schema": { "$ref": "#/entities/ArdRecord" },
+      "description": "Catálogo vivo de Requerimientos de Arquitectura (ARD-XXX) administrado por el Director de Plataforma sin borrado físico."
     }
   }
 }

@@ -1,188 +1,159 @@
-# PulseCheck — Guía de Despliegue DEV, QA, Ramas Efímeras y Marcha Blanca
+# Kaypi — Tutorial de 3 Ambientes Fijos (DEV, QA y PROD) y Pases Controlados
 
-Esta guía resume la configuración exacta de **GitHub Actions**, **Render**, **Firebase** y **Cloudflare DNS** para probar la **marcación móvil (Passkey + OTP)** en **Render DEV** de inmediato y luego escalar hacia **QA** y **Marcha Blanca / Producción**.
+> **Arquitectura oficial (ISO/IEC 27001 A.8.31 · ISO 9001 8.5.6):** Cero previews efímeros. Kaypi opera exclusivamente con **3 ambientes fijos e independientes**: **DEV (`develop`)**, **QA (`main`)** y **PROD (tag `v*.*.*`)**.
 
 ---
 
-## 0. Inicio Rápido: Desplegar DEV en Render y Probar en Celular (5 minutos)
+## 1. Mapa de los 3 Ambientes Fijos (Despliegue Gradual en 3 Etapas)
 
-### Paso 1 — Subir el repositorio a GitHub y crear el servicio en Render
-1. Sube este proyecto a un repositorio en GitHub (rama principal `main`).
-2. En **Render → New → Blueprint**, selecciona tu repositorio (o crea un **Web Service** manual apuntando a `main` con `Build Command: npm install --include=dev && npm run build` y `Start Command: NODE_ENV=production npx tsx server.ts`).
-3. Si usas el Blueprint `render.yaml`, Render creará `pulsecheck-dev` en plan **Free** con URL HTTPS automática: `https://pulsecheck-dev.onrender.com`.
+Puedes adoptar los 3 ambientes **sin bloqueos y paso a paso**:
 
-### Paso 2 — Variables mínimas para DEV (`pulsecheck-dev-env`)
-Solo necesitas estas variables para probar la marcación móvil en DEV:
+- **Etapa 1 (Hoy — Operación inmediata):** tu proyecto Firebase actual (`gen-lang-client-0386581224`, base nombrada `ai-studio-pulsecheck-2c87d010-e3b6-49f7-9e06-cecf606319ea`) y tu servicio Render actual operan como **DEV (`develop`)**.
+- **Etapa 2 (Gradual — Cuando armes QA):** creas `kaypi-qa` en Firebase + `pulsecheck-qa` en Render en `main`. Mientras tanto, el workflow `Deploy QA (Manual on main)` **no falla** si aún faltan secretos de QA: ejecuta todas las validaciones y muestra un aviso informativo (`::notice::`).
+- **Etapa 3 (Salida a clientes):** creas `kaypi-prod` + `pulsecheck-prod` y liberas con tags inmutables `v*.*.*`.
 
-| Variable | Valor en DEV | Notas |
+| Ambiente | Rama / Trigger | Disparo CI/CD | GitHub Environment | Firebase Firestore | Render Service | Mocks / OTP |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **DEV** *(Etapa 1 · Hoy)* | `develop` | **Automático** en cada `push` a `develop` (`deploy-dev.yml`) | `development` | **Tu Firebase actual** (`gen-lang-client-0386581224`) | `pulsecheck-dev` (`branch: develop`) | Mocks permitidos / `dev_preview` |
+| **QA** *(Etapa 2 · Gradual)* | `main` | **Manual** vía `Actions → Deploy QA (Manual on main)` (`deploy-qa-release.yml`) | `qa` | Proyecto **Firebase QA** (`kaypi-qa`) | `pulsecheck-qa` (`branch: main`) | `VITE_ENABLE_MOCKS=false` / OTP real Resend |
+| **PROD** *(Etapa 3)* | Tag `v*.*.*` desde `main` | **Automático al subir tag** + **Compuerta de aprobación obligatoria** (`deploy-prod-tag.yml`) | `production` (Required Reviewer: **Director de Plataforma**) | Proyecto **Firebase PROD** (`kaypi-prod`) | `pulsecheck-prod` (`branch: main`, deploy por SHA exacto) | `VITE_ENABLE_MOCKS=false` / OTP real Resend |
+
+Todos los pipelines ejecutan las 4 compuertas de calidad antes de desplegar:
+1. `npm run lint` (TypeScript estricto)
+2. `npx eslint firestore.rules` (validación estática de seguridad ISO 27001)
+3. `npm run verify:iso` (suite automatizada ISO 25010 / 27001 / 9001 / 27701)
+4. `npm run build` (compilación de producción)
+
+---
+
+## 2. Paso a Paso: Configurar Firebase por Etapa (DEV hoy → QA → PROD)
+
+Para cumplir 100% con **ISO/IEC 27001 (A.8.31)**, cada ambiente debe usar un proyecto Firebase distinto al completar las 3 etapas:
+
+1. **Etapa 1 (Hoy) — Firebase DEV (tu proyecto actual `gen-lang-client-0386581224`):**
+   - Mantén Firestore y Authentication (Google) activos en tu proyecto actual.
+   - En *Configuración del proyecto → Cuentas de servicio*, genera una clave privada JSON y guárdala para `FIREBASE_SERVICE_ACCOUNT_DEV`.
+   - **Importante (base nombrada):** guarda también `FIREBASE_DATABASE_ID_DEV` = `ai-studio-pulsecheck-2c87d010-e3b6-49f7-9e06-cecf606319ea` para que `deploy-dev.yml` despliegue `firestore.rules` a tu base exacta.
+   - Mantén tus variables `VITE_FIREBASE_*` actuales en el Env Group `pulsecheck-dev-env` de Render.
+
+2. **Etapa 2 (Gradual) — Firebase QA (`kaypi-qa`):**
+   - Cuando estés listo para armar QA, crea `kaypi-qa` en [Firebase Console](https://console.firebase.google.com/), habilita Firestore Database + Authentication (Google).
+   - Genera su clave privada JSON en *Cuentas de servicio* para `FIREBASE_SERVICE_ACCOUNT_QA`.
+   - Copia sus `VITE_FIREBASE_*` al Env Group `pulsecheck-qa-env` en Render.
+
+3. **Etapa 3 — Firebase PROD (`kaypi-prod`):**
+   - Crea el proyecto exclusivo de Producción con Firestore en región estable (p. ej. `us-central1` o `southamerica-east1`) y Authentication (Google) con dominio autorizado `kaypi.pe`.
+   - Genera su clave privada JSON en *Cuentas de servicio* para `FIREBASE_SERVICE_ACCOUNT_PROD`.
+   - Copia sus `VITE_FIREBASE_*` al Env Group `pulsecheck-prod-env` en Render.
+
+---
+
+## 3. Paso a Paso: Configurar los 3 GitHub Environments y Secretos
+
+Ve a tu repositorio en GitHub → **Settings → Environments** y crea los environments conforme avances en cada etapa:
+
+### A. Environment `development` (Etapa 1 — Configurar hoy, sin aprobador manual)
+| Tipo | Nombre | Valor |
 | :--- | :--- | :--- |
-| `NODE_ENV` | `production` | Sirve el bundle compilado `dist/` de Vite. |
-| `VITE_APP_ENV` | `development` | Mantiene el banner OTP en pantalla en DEV (sin necesidad de correo). |
-| `VITE_ENABLE_MOCKS` | `true` | Habilita cuentas demo y accesos rápidos DEV. |
-| `PII_ENCRYPTION_KEY` | *(Generado por Render)* | Secreto mínimo 32 caracteres para cifrado PII AES-256-GCM y HMAC OTP. |
-| `VITE_FIREBASE_*` | *(Desde tu proyecto Firebase)* | Solo necesarios si quieres iniciar sesión con Google y persistir en Firestore. |
+| Secret | `FIREBASE_PROJECT_ID_DEV` | `gen-lang-client-0386581224` |
+| Secret | `FIREBASE_DATABASE_ID_DEV` | `ai-studio-pulsecheck-2c87d010-e3b6-49f7-9e06-cecf606319ea` |
+| Secret | `FIREBASE_SERVICE_ACCOUNT_DEV` | JSON completo de la cuenta de servicio de tu Firebase actual |
+| Secret | `RENDER_API_KEY` | API Key de Render (puede ir también en Repository Secrets) |
+| Secret | `RENDER_DEV_SERVICE_ID` | ID `srv-...` de tu servicio Render actual apuntado a `develop` |
+| Variable | `DEV_BASE_URL` | `https://dev.kaypi.pe` o la URL `.onrender.com` de tu DEV |
 
-> **Validación rápida de salud:** abre `https://pulsecheck-dev.onrender.com/api/health` y confirma `"ok": true`, `"env": "development"` y `"otpDeliveryMode": "dev_preview"`.
+### B. Environment `qa` (Etapa 2 — Opcional hoy; el pipeline tolera secretos pendientes)
+| Tipo | Nombre | Valor |
+| :--- | :--- | :--- |
+| Secret | `FIREBASE_PROJECT_ID_QA` | ID de tu nuevo proyecto Firebase QA (`kaypi-qa`) |
+| Secret | `FIREBASE_SERVICE_ACCOUNT_QA` | JSON completo de la cuenta de servicio Firebase QA |
+| Secret | `FIREBASE_DATABASE_ID_QA` | _(Opcional)_ Solo si usas base nombrada en QA (vacío = default) |
+| Secret | `RENDER_API_KEY` | API Key de Render |
+| Secret | `RENDER_QA_SERVICE_ID` | ID `srv-...` del servicio `pulsecheck-qa` |
+| Variable | `QA_BASE_URL` | `https://qa.kaypi.pe` o `https://pulsecheck-qa.onrender.com` |
 
-### Paso 3 — Autorizar el dominio en Firebase (si usas Google Sign-In)
-1. En **Firebase Console → Authentication → Settings → Authorized domains**, agrega `pulsecheck-dev.onrender.com`.
-2. Para entornos efímeros de PR, agrega también el hostname específico del preview cuando lo uses.
+### C. Environment `production` (Etapa 3 — **Required Reviewers: Director de Plataforma**)
+- Activa **Required reviewers** y agrega tu usuario de GitHub.
+- En **Deployment branches and tags**, selecciona **Selected branches and tags** y agrega la regla de tag `v*.*.*`.
 
-### Paso 4 — Probar la marcación móvil en iPhone (Safari) o Android (Chrome)
-1. Abre `https://pulsecheck-dev.onrender.com/?tenant=idm` en tu celular (HTTPS real, fuera de iframes).
-2. *(Opcional)* Instala la app como PWA (**Compartir → Añadir a pantalla de inicio** en iOS o **Instalar app** en Android).
-3. Inicia sesión como colaborador y pulsa **Iniciar Jornada**:
-   - **Primera vez (Vinculación):** aparecerá el panel inferior **“Vincular dispositivo confiable”** → pulsa **Vincular y confirmar** y autoriza con Face ID / Huella / PIN (nunca pedirá permisos GPS).
-   - **Segunda marcación (1 toque):** pulsa **Finalizar Jornada** → reconocerá tu equipo (`iPhone · Safari` o `Android · Chrome`) y validará el desafío WebAuthn en el servidor en 1 toque.
-   - **Respaldo OTP:** pulsa **Usar código OTP** → en DEV verás el banner superior con el código de 6 dígitos validado en el servidor.
-   - **Desvincular equipo:** puedes desvincular tu dispositivo confiable desde el pie de la tarjeta principal o desde el panel de marcación para repetir la prueba de enrolamiento.
-
-### Paso 5 — Activar OTP por correo real en QA y Producción
-En **QA (`VITE_APP_ENV=qa`)** y **Producción (`VITE_APP_ENV=production`)**, el servidor **nunca** devuelve el código OTP en pantalla. Agrega estas dos variables en `pulsecheck-qa-env` y `pulsecheck-prod-env`:
-- `RESEND_API_KEY`: clave API de [Resend](https://resend.com) (plan gratuito de 3,000 correos/mes).
-- `OTP_FROM_EMAIL`: remitente verificado, por ejemplo `PulseCheck <no-reply@pulsecheck.pe>`.
-
-### Paso 6 — Resguardar la Llave Privada Maestra (2FA) y Cadena de Altas en QA/Producción
-El acceso de **Super Admin PulseCheck** exige doble factor (**Factor 1: Llave Privada de 256 bits** + **Factor 2: OTP por correo**):
-1. **Generación inicial única:** al ingresar por primera vez con tu correo propietario (`PLATFORM_OWNER_EMAIL`) en un entorno sin llave configurada, pulsa **“Generar llave privada maestra (256-bit)”** y usa **Copiar llave** o **Descargar `.key`**.
-2. **Dónde guardarla de forma segura (3 capas):**
-   - **Gestor de contraseñas (uso diario):** guárdala en **1Password** o **Bitwarden** (nunca en WhatsApp, correo ni en el código fuente).
-   - **Render Secrets (servidor):** pega el valor en `PLATFORM_OWNER_MASTER_KEY` (o su hash `scrypt:...` en `PLATFORM_OWNER_KEY_HASH`) dentro de `pulsecheck-qa-env` y `pulsecheck-prod-env` (usa **llaves distintas** para QA y Producción).
-   - **Respaldo offline:** si descargaste el archivo `.key`, guárdalo en una bóveda cifrada o USB y bórralo de Descargas.
-3. **Cadena jerárquica de altas en QA y Producción:**
-   1. **Super Admin PulseCheck (2FA)** crea la **Consultora** y asigna a su **Admin Maestro (Gerente de Servicio)** (el correo RR.HH. inicial es opcional).
-   2. **Admin Maestro** ingresa con OTP y, desde **Admin / RR.HH. → Equipo de gestión**, crea sus cuentas de **RR.HH.** y **Líderes / PM**.
-   3. **RR.HH.** da de alta a los **Colaboradores** (manual en celular o carga masiva Excel en laptop).
-   4. **Colaboradores** ingresan por OTP, vinculan su **Face ID / Huella / PIN** en el primer marcado y luego pueden ingresar y marcar con 1 toque.
+| Tipo | Nombre | Valor |
+| :--- | :--- | :--- |
+| Secret | `FIREBASE_PROJECT_ID_PROD` | ID de tu proyecto Firebase PROD |
+| Secret | `FIREBASE_SERVICE_ACCOUNT_PROD` | JSON completo de la cuenta de servicio Firebase PROD |
+| Secret | `FIREBASE_DATABASE_ID_PROD` | _(Opcional)_ Solo si usas base nombrada en PROD |
+| Secret | `RENDER_API_KEY` | API Key de Render |
+| Secret | `RENDER_PROD_SERVICE_ID` | ID `srv-...` del servicio `pulsecheck-prod` |
+| Variable | `PROD_BASE_URL` | `https://kaypi.pe` |
 
 ---
 
-## 1. Mapa de Proveedores y Costos Estimados
+## 4. Paso a Paso: Configurar los 3 Servicios en Render
 
-| Capa | Proveedor | Fase 1 (DEV + QA) | Fase 2–3 (Marcha Blanca / Prod) |
-| :--- | :--- | :--- | :--- |
-| **Repositorio y CI/CD** | GitHub + GitHub Actions | $0/mes (2,000 min/mes gratis) | $0/mes |
-| **Hosting App + API** | Render (Blueprint `render.yaml`) | $0–$7/mes (`dev` Free + `qa` Starter) | $14/mes (`qa` $7 + `prod` $7) |
-| **Base de Datos y Auth** | Firebase (3 proyectos aislados) | $0/mes (`dev` + `qa` en Spark gratis) | $0+ (Blaze con cuota gratuita diaria) |
-| **Dominio** | Punto.pe (`.pe`) o Cloudflare (`.com`) | $0 (usa `.onrender.com`) | ~$35–$45/año (`.pe`) o ~$10.50/año (`.com`) |
-| **DNS, SSL y Enrutamiento** | Cloudflare DNS + Workers | $0 (Fase 2+) | $0/mes (Plan Free + 100k req/día) |
+Conecta el repositorio a Render usando el Blueprint `/render.yaml` (o adapta primero tu servicio actual como DEV):
 
----
+1. **`pulsecheck-dev` (Hoy):** Cambia la rama de tu servicio actual a `develop` · `Auto-Deploy: No` (lo dispara GitHub Actions tras pasar `verify:iso`) · Env Group: `pulsecheck-dev-env` con tus `VITE_FIREBASE_*` actuales.
+2. **`pulsecheck-qa` (Gradual):** Branch: `main` · `Auto-Deploy: No` (se dispara manualmente desde GitHub Actions) · Env Group: `pulsecheck-qa-env`.
+3. **`pulsecheck-prod` (Salida a clientes):** Branch: `main` · `Auto-Deploy: No` (lo promueve GitHub Actions con el SHA exacto del tag `v*.*.*`) · Env Group: `pulsecheck-prod-env`.
 
-## 2. Flujo de Ramas y Promoción a Entornos
-
-Se usa **`main`** como única rama principal integrada (sin duplicar `main` + `master`):
-
-1. **Desarrollo diario + Entorno Efímero DEV (`feature/*` → PR hacia `main`)**
-   - Al abrir un Pull Request hacia `main`, GitHub Actions ejecuta automáticamente `npm run lint` y `npm run build` (`.github/workflows/ci-pr-preview.yml`).
-   - Si necesitas probar visualmente el cambio, agrega la etiqueta **`preview`** al PR: se despliega un entorno efímero en Render conectado a **Firebase DEV** y el bot publica la URL en el PR (`https://pulsecheck-dev-pr-XX.onrender.com/?tenant=idm`).
-   - Al cerrar o fusionar el PR, el entorno efímero se destruye automáticamente (y caduca tras 3 días de inactividad).
-
-2. **Congelamiento y Pruebas QA (`release/*` desde `main`)**
-   - Para iniciar ciclo de pruebas QA:
-     ```bash
-     git checkout main && git pull
-     git checkout -b release/1.0.0
-     git push -u origin release/1.0.0
-     ```
-   - El workflow `.github/workflows/deploy-qa-release.yml` valida el build y despliega ese **commit SHA exacto** en el servicio **Render QA** (`pulsecheck-qa`), conectado a **Firebase QA**.
-   - Cualquier corrección de bugs durante QA se sube a `release/1.0.0` y actualiza QA automáticamente sin frenar nuevas features en `main`.
-
-3. **Liberación a Marcha Blanca / Producción (Tag semántico `v*.*.*`)**
-   - Cuando QA aprueba `release/1.0.0`:
-     1. Fusionar los bugfixes de `release/1.0.0` de regreso a `main` (*merge-back*).
-     2. Crear y publicar el tag inmutable:
-        ```bash
-        git checkout release/1.0.0
-        git tag -a v1.0.0 -m "Marcha blanca v1.0.0"
-        git push origin v1.0.0
-        ```
-   - El workflow `.github/workflows/deploy-prod-tag.yml` valida el build productivo (`VITE_APP_ENV=production`, `VITE_ENABLE_MOCKS=false`), pasa por el aprobador del entorno `production` en GitHub Environments y despliega ese **commit SHA exacto** en **Render Producción**.
-   - **Rollback inmediato**: ejecuta manualmente `Deploy Production` (`workflow_dispatch`) indicando el tag anterior (ej. `v1.0.0`).
+En los Env Groups `pulsecheck-qa-env` y `pulsecheck-prod-env`, asegúrate de cargar:
+- `PII_ENCRYPTION_KEY` (clave AES-256 distinta por cada ambiente)
+- `RESEND_API_KEY` y `OTP_FROM_EMAIL` (`no-reply@kaypi.pe`)
+- `PLATFORM_OWNER_EMAIL` (correo del **Director de Plataforma**)
+- `PLATFORM_OWNER_KEY_HASH` (hash `scrypt` generado desde el Backoffice)
+- `PLATFORM_OWNER_BACKUP_EMAIL` y `PLATFORM_OWNER_BACKUP_KEY_HASH` (llave de respaldo offline)
+- Todas las variables `VITE_FIREBASE_*` del proyecto correspondiente
 
 ---
 
-## 3. Configuración en GitHub (Secrets, Variables y Environments)
+## 5. Flujo Diario de Trabajo (Comandos Git Exactos)
 
-En **GitHub → Settings → Environments**, crea tres entornos: `dev-preview`, `qa` y `production` (en `production`, activa **Required reviewers** con tu usuario).
+### 1) Crear la rama fija `develop` (solo la primera vez)
+```bash
+git checkout main
+git pull origin main
+git checkout -b develop
+git push -u origin develop
+```
 
-### Secrets requeridos (`Settings → Secrets and variables → Actions → Secrets`)
+### 2) Desarrollar y desplegar automáticamente en DEV
+```bash
+git checkout develop
+git pull origin develop
+# ... realiza tus cambios y verifica localmente:
+npm run lint && npx eslint firestore.rules && npm run verify:iso
+git add .
+git commit -m "feat(ARD-014): mejora en módulo de gobierno"
+git push origin develop
+```
+> Al hacer `push` a `develop`, GitHub Actions ejecuta `Deploy DEV (Automatic on develop)`, actualiza `firestore.rules` en Firebase DEV y despliega `pulsecheck-dev`.
 
-| Secret | Uso |
-| :--- | :--- |
-| `RENDER_API_KEY` | Token de API de Render (`Account Settings → API Keys`) para desplegar por `commitId` exacto. |
-| `RENDER_DEV_SERVICE_ID` | ID del servicio `pulsecheck-dev` (`srv-...`) para previews efímeros. |
-| `RENDER_QA_SERVICE_ID` | ID del servicio `pulsecheck-qa` (`srv-...`) para ramas `release/*`. |
-| `RENDER_PROD_SERVICE_ID` | ID del servicio `pulsecheck-prod` (`srv-...`) para tags `v*.*.*`. |
-| `RENDER_QA_DEPLOY_HOOK_URL` | *(Alternativa opcional si no usas `RENDER_API_KEY`)* Deploy Hook de `pulsecheck-qa`. |
-| `RENDER_PROD_DEPLOY_HOOK_URL` | *(Alternativa opcional si no usas `RENDER_API_KEY`)* Deploy Hook de `pulsecheck-prod`. |
+### 3) Pasar de DEV (`develop`) a QA (`main`) con despliegue manual
+1. Abre un Pull Request `develop → main` en GitHub (se valida automáticamente con `CI Validation`).
+2. Fusiona el PR a `main`.
+3. Ve a GitHub → **Actions → Deploy QA (Manual on main) → Run workflow** (rama `main`).
+4. Verifica los flujos en `https://qa.kaypi.pe` (acceso de **Director de Plataforma 2FA**, Soporte Maker-Checker, Gerente/NDA, RR.HH. y Colaborador).
 
-### Variables opcionales (`Settings → Secrets and variables → Actions → Variables`)
+### 4) Liberar a Producción con Tag Semántico `v*.*.*`
+```bash
+git checkout main
+git pull origin main
+git tag -a v1.0.0 -m "Kaypi v1.0.0 — Liberación inicial 3 ambientes e ISO"
+git push origin v1.0.0
+```
+Esto dispara automáticamente `Deploy Production (Semantic Tags v*.*.*)`:
+1. Valida `npm run lint`, `npx eslint firestore.rules`, `npm run verify:iso` y `npm run build`.
+2. Analiza el diff real contra el tag anterior y crea el **GitHub Issue `[PROD] Pase a Producción v1.0.0`** con proveedores impactados y códigos `ARD-XXX`.
+3. Se detiene esperando la aprobación del **Director de Plataforma** en el Environment `production`.
+4. Al aprobar: despliega `firestore.rules` en **Firebase Producción**, promueve el SHA exacto en **Render Producción**, verifica `/api/health` y comenta la evidencia en el Issue.
 
-| Variable | Ejemplo |
-| :--- | :--- |
-| `QA_BASE_URL` | `https://pulsecheck-qa.onrender.com` (Fase 1) → `https://qa.pulsecheck.pe` (Fase 2) |
-| `PROD_BASE_URL` | `https://pulsecheck.pe` |
-| `RENDER_DEV_PREVIEW_PREFIX` | `pulsecheck-dev-pr` |
-
----
-
-## 4. Configuración en Render (`render.yaml`)
-
-1. Conecta tu repositorio de GitHub en **Render → New → Blueprint**; Render leerá `/render.yaml` y creará los 3 servicios (`pulsecheck-dev`, `pulsecheck-qa`, `pulsecheck-prod`) y los 3 grupos de variables (`pulsecheck-dev-env`, `pulsecheck-qa-env`, `pulsecheck-prod-env`).
-2. En `pulsecheck-dev → Settings → Previews`, verifica que **Pull Request Previews** esté en **Manual** (para que solo se creen previews cuando apliques la etiqueta `preview`).
-3. Completa en cada **Environment Group** sus credenciales independientes:
-   - `PII_ENCRYPTION_KEY`: Render la genera automáticamente por entorno (`generateValue: true`), **nunca la compartas entre QA y Producción**.
-   - `GEMINI_API_KEY`: clave server-side de Gemini (sin prefijo `VITE_`).
-   - `VITE_FIREBASE_*`: credenciales web del proyecto Firebase correspondiente (`pulsecheck-dev`, `pulsecheck-qa` o `pulsecheck-prod`).
-   - `VITE_ADMIN_EMAILS`: correos autorizados como Backoffice SaaS.
-
----
-
-## 5. Aislamiento en Firebase (3 Proyectos Separados)
-
-Crea tres proyectos en Firebase Console:
-- `pulsecheck-dev` → conectado a `pulsecheck-dev-env`
-- `pulsecheck-qa` → conectado a `pulsecheck-qa-env`
-- `pulsecheck-prod` → conectado a `pulsecheck-prod-env`
-
-En cada proyecto:
-1. Habilita **Firestore Database** y **Authentication (Google)**.
-2. Despliega las reglas de seguridad de `/firestore.rules` en el proyecto correspondiente.
-3. En **Authentication → Settings → Authorized domains**, agrega:
-   - En **DEV**: `localhost`, `pulsecheck-dev.onrender.com`.
-   - En **QA**: `pulsecheck-qa.onrender.com`, `qa.pulsecheck.pe` y los subdominios `*-qa.pulsecheck.pe` que uses con Google Sign-In.
-   - En **PROD**: `pulsecheck.pe`, `www.pulsecheck.pe` y los subdominios de cada consultora dada de alta en Marcha Blanca.
+### 5) Rollback inmediato en Producción
+En GitHub → **Actions → Deploy Production (Semantic Tags v*.*.*) → Run workflow**, escribe el tag anterior estable (ej. `v1.0.0`) y aprueba en `production`.
 
 ---
 
-## 6. Fase 2: Dominio Propio, Cloudflare DNS y Subdominios (`cliente-qa` vs `cliente`)
+## 6. Seguridad de Acceso 2FA del Director de Plataforma
 
-1. Compra el dominio (`pulsecheck.pe` en Punto.pe o `pulsecheck.com` en Cloudflare Registrar) y cambia los nameservers hacia **Cloudflare (Plan Free)**.
-2. En **Cloudflare → SSL/TLS**, configura modo **Full (Strict)** y activa **Always Use HTTPS**.
-3. En **Cloudflare → DNS**, crea estos registros (todos con **Proxy activado — nube naranja**):
-
-| Tipo | Nombre | Destino | Propósito |
-| :--- | :--- | :--- | :--- |
-| `CNAME` | `@` | `pulsecheck-prod.onrender.com` | Portada principal (`pulsecheck.pe`) |
-| `CNAME` | `www` | `pulsecheck-prod.onrender.com` | Redirección `www.pulsecheck.pe` |
-| `CNAME` | `*` | `pulsecheck-prod.onrender.com` | Wildcard único para todas las consultoras |
-
-4. Para separar automáticamente `qa.pulsecheck.pe` y `*-qa.pulsecheck.pe` hacia **Render QA** sin crear registros DNS manuales por cada cliente:
-   - Crea un **Cloudflare Worker** usando el código en `/infra/cloudflare-subdomain-router.js`.
-   - Configura sus variables (`BASE_DOMAIN=pulsecheck.pe`, `QA_ORIGIN=https://pulsecheck-qa.onrender.com`, `PROD_ORIGIN=https://pulsecheck-prod.onrender.com`).
-   - Asigna la ruta `*pulsecheck.pe/*` al Worker.
-5. En Render:
-   - En `pulsecheck-prod → Settings → Custom Domains`, agrega `pulsecheck.pe`, `www.pulsecheck.pe` y `*.pulsecheck.pe`.
-   - En `pulsecheck-qa → Settings → Custom Domains`, agrega `qa.pulsecheck.pe` (y cualquier `cliente-qa.pulsecheck.pe` si prefieres CNAME directo sin Worker).
-
----
-
-## 7. Checklist de Salida a Marcha Blanca
-
-- [ ] `GET https://pulsecheck.pe/api/health` responde `ok: true`, `env: "production"` y `piiEncryption.persistentKeyConfigured: true`.
-- [ ] `VITE_APP_ENV=production` y `VITE_ENABLE_MOCKS=false` confirmados en `pulsecheck-prod`.
-- [ ] Portada principal muestra únicamente el **Buscador de espacio corporativo** (sin listado de consultoras demo ni botón `Probar noexiste`).
-- [ ] Página de subdominio inexistente oculta la lista de consultoras activas.
-- [ ] Reglas `/firestore.rules` desplegadas en `pulsecheck-prod` y verificadas.
-- [ ] Primera consultora piloto creada desde el Backoffice SaaS y probada en `tuconsultora.pulsecheck.pe`.
+El acceso del **Director de Plataforma** exige doble factor (**Factor 1: Llave Privada de 256 bits** + **Factor 2: OTP por correo**):
+1. **Director de Plataforma (2FA)** gestiona consultoras, planes (Grandfathering), dictamen final de pagos, equipo de Soporte, matriz ISO y pases QA→PROD.
+2. **Soporte Interno (`platform_support`)** consulta cartera en modo solo lectura y marca pagos como `revisado_soporte` previa confirmación OTP/Passkey.
+3. **Gerente de Consultora (`master`)** firma el Contrato SaaS + NDA con OTP en su primer ingreso y habilita a RR.HH. y Líderes.

@@ -76,7 +76,7 @@ export const LeaderView: React.FC<LeaderViewProps> = ({
 }) => {
   const [aiSummary, setAiSummary] = useState<TeamSummaryResponse | null>(null);
   const [loadingAi, setLoadingAi] = useState(false);
-  const [mobileAiOpen, setMobileAiOpen] = useState(false);
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
 
   const [inboxTab, setInboxTab] = useState<InboxTab>('todos');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -195,29 +195,78 @@ export const LeaderView: React.FC<LeaderViewProps> = ({
   const remainingMembersCount = Math.max(0, filteredMembers.length - visibleMembers.length);
 
   return (
-    <div className="space-y-4 sm:space-y-6">
-      {/* Desktop AI Summary (always visible on md+, collapsed toggle on mobile so Approvals stay first) */}
-      <section className="hidden md:block rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6">
-        <div className="flex items-start justify-between gap-4">
-          <div className="space-y-1.5 max-w-3xl">
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#0052CC] dark:text-[#579DFF]">
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>Resumen IA del Equipo</span>
-              {aiSummary && (
-                <>
-                  <span aria-hidden="true" className="text-[#5E6C84] dark:text-[#8C9BAB]">·</span>
-                  <span className="font-normal text-[#5E6C84] dark:text-[#8C9BAB]">
-                    {aiSummary.source === 'gemini' ? 'Gemini AI' : 'Respaldo local'}
-                  </span>
-                </>
+    <div className="space-y-5 sm:space-y-6">
+      {/* Compact KPIs */}
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <div className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] p-4">
+          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">En jornada</p>
+          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#00875A] dark:text-[#4BCE97]">
+            {metrics.active}
+          </p>
+        </div>
+        <div className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] p-4">
+          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Pendientes</p>
+          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#B36B00] dark:text-[#F5CD47]">
+            {totalPendingCount}
+          </p>
+        </div>
+        <div className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] p-4">
+          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Horas equipo (sem.)</p>
+          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#172B4D] dark:text-[#E2E8F0]">
+            {metrics.totalHours.toFixed(1)}h
+          </p>
+        </div>
+        <div className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] p-4">
+          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Finalizados</p>
+          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#172B4D] dark:text-[#E2E8F0]">
+            {metrics.finished}
+          </p>
+        </div>
+      </section>
+
+      {/* Collapsible Weekly Insight Bar (collapsed by default for calm focus) */}
+      <section className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] overflow-hidden">
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-5 py-3">
+          <button
+            type="button"
+            onClick={() => setAiPanelOpen((prev) => !prev)}
+            className="flex-1 flex items-center justify-between gap-2 text-left min-h-[36px]"
+          >
+            <span className="inline-flex items-center gap-2 text-xs font-medium text-[#172B4D] dark:text-[#E2E8F0]">
+              <Sparkles className="h-3.5 w-3.5 text-[#0052CC] dark:text-[#579DFF] shrink-0" />
+              <span>Resumen semanal del equipo</span>
+              {!aiPanelOpen && aiSummary?.summary && (
+                <span className="hidden md:inline font-normal text-[#5E6C84] dark:text-[#8C9BAB] truncate max-w-md">
+                  · {aiSummary.summary}
+                </span>
               )}
-            </div>
+            </span>
+            <ChevronDown
+              className={`h-4 w-4 text-[#5E6C84] dark:text-[#8C9BAB] shrink-0 transition-transform ${
+                aiPanelOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+          {aiPanelOpen && (
+            <button
+              type="button"
+              disabled={loadingAi || members.length === 0}
+              onClick={loadSummary}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-2.5 py-1.5 text-xs font-medium text-[#172B4D] dark:text-[#E2E8F0] hover:bg-[#EBECF0] dark:hover:bg-[#2C333A] transition whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingAi ? 'animate-spin' : ''}`} />
+              Actualizar
+            </button>
+          )}
+        </div>
+        {aiPanelOpen && (
+          <div className="px-4 sm:px-5 pb-4 pt-3 border-t border-[#E4E6EB] dark:border-[#38414A] space-y-1.5">
             {loadingAi && !aiSummary ? (
-              <div className="h-5 w-80 max-w-full rounded bg-[#F4F5F7] dark:bg-[#1D2125] animate-pulse" />
+              <div className="h-4 w-72 max-w-full rounded bg-[#F7F8FA] dark:bg-[#1D2125] animate-pulse" />
             ) : (
               <>
-                <p className="text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                  {aiSummary?.summary || 'Agrega colaboradores o carga los datos demo para generar insights.'}
+                <p className="text-sm text-[#172B4D] dark:text-[#E2E8F0] leading-relaxed">
+                  {aiSummary?.summary || 'Agrega colaboradores para ver el resumen semanal.'}
                 </p>
                 {aiSummary?.highlights && aiSummary.highlights.length > 0 && (
                   <ul className="pt-1 space-y-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
@@ -229,58 +278,21 @@ export const LeaderView: React.FC<LeaderViewProps> = ({
               </>
             )}
           </div>
-          <button
-            type="button"
-            disabled={loadingAi || members.length === 0}
-            onClick={loadSummary}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] px-3 py-2 text-xs font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#EBECF0] dark:hover:bg-[#2C333A] transition whitespace-nowrap shrink-0 self-start min-h-[38px]"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingAi ? 'animate-spin' : ''}`} />
-            Actualizar
-          </button>
-        </div>
-      </section>
-
-      {/* Compact KPIs */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5 sm:p-4">
-          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">En jornada</p>
-          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#00875A] dark:text-[#4BCE97]">
-            {metrics.active}
-          </p>
-        </div>
-        <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5 sm:p-4">
-          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Pendientes</p>
-          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#FF991F] dark:text-[#F5CD47]">
-            {totalPendingCount}
-          </p>
-        </div>
-        <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5 sm:p-4">
-          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Horas equipo (sem.)</p>
-          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
-            {metrics.totalHours.toFixed(1)}h
-          </p>
-        </div>
-        <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5 sm:p-4">
-          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Finalizados</p>
-          <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
-            {metrics.finished}
-          </p>
-        </div>
+        )}
       </section>
 
       {/* Main Grid: Approvals FIRST on mobile (order-1), Team Search SECOND on mobile (order-2); 2-col desktop preserves Team left + Approvals right */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Approvals Inbox — Priority #1 on Mobile */}
-        <section className="order-1 lg:order-2 lg:col-span-5 rounded-2xl sm:rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
-          <div className="px-4 sm:px-6 py-3.5 sm:py-4 border-b border-[#DFE1E6] dark:border-[#38414A] space-y-2.5">
+        <section className="order-1 lg:order-2 lg:col-span-5 rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] overflow-hidden">
+          <div className="px-4 sm:px-5 py-4 border-b border-[#E4E6EB] dark:border-[#38414A] space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#E2E8F0]">
                   Bandeja de aprobaciones
                 </h2>
                 <p className="hidden sm:block text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
-                  Justificaciones y vacaciones/permisos del chapter. Nadie se auto-aprueba.
+                  Justificaciones y solicitudes de tu equipo.
                 </p>
               </div>
               <span className="text-xs font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
@@ -288,7 +300,7 @@ export const LeaderView: React.FC<LeaderViewProps> = ({
               </span>
             </div>
 
-            <div className="grid grid-cols-3 rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125] p-1 border border-[#DFE1E6] dark:border-[#38414A]">
+            <div className="grid grid-cols-3 rounded-xl bg-[#F0F2F5] dark:bg-[#1D2125] p-1 border border-[#E4E6EB] dark:border-[#38414A]">
               {(
                 [
                   { id: 'todos', label: `Todos (${totalPendingCount})` },
@@ -489,12 +501,8 @@ export const LeaderView: React.FC<LeaderViewProps> = ({
                       </span>
                     </div>
 
-                    <p className="text-xs text-[#172B4D] dark:text-[#B6C2CF] leading-relaxed">
+                    <p className="text-xs text-[#172B4D] dark:text-[#E2E8F0] leading-relaxed">
                       {req.motivo}
-                    </p>
-                    <p className="hidden sm:block text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
-                      Motor: {req.aiSource === 'gemini' ? 'Gemini AI' : 'Respaldo local'} · ID{' '}
-                      <span className="font-mono">{req.anonymizedId}</span>
                     </p>
 
                     {!isPending && (req.reviewNote || req.reviewedByName) && (
@@ -580,11 +588,11 @@ export const LeaderView: React.FC<LeaderViewProps> = ({
         </section>
 
         {/* Searchable Live Team Status — Scales cleanly to N consultants */}
-        <section className="order-2 lg:order-1 lg:col-span-7 rounded-2xl sm:rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
-          <div className="px-4 sm:px-6 py-4 border-b border-[#DFE1E6] dark:border-[#38414A] space-y-3">
+        <section className="order-2 lg:order-1 lg:col-span-7 rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] overflow-hidden">
+          <div className="px-4 sm:px-5 py-4 border-b border-[#E4E6EB] dark:border-[#38414A] space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#E2E8F0]">
                   Estado de mi equipo
                 </h2>
                 <p className="hidden sm:block text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
@@ -721,39 +729,6 @@ export const LeaderView: React.FC<LeaderViewProps> = ({
           )}
         </section>
       </div>
-
-      {/* Collapsible Mobile AI Summary (below Approvals & Team Search) */}
-      <section className="md:hidden rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setMobileAiOpen((prev) => !prev)}
-          className="w-full flex items-center justify-between gap-2 px-4 py-3.5 text-left min-h-[48px]"
-        >
-          <span className="inline-flex items-center gap-2 text-xs font-semibold text-[#0052CC] dark:text-[#579DFF]">
-            <Sparkles className="h-3.5 w-3.5" />
-            Resumen IA del equipo
-          </span>
-          <ChevronDown
-            className={`h-4 w-4 text-[#5E6C84] dark:text-[#8C9BAB] transition-transform ${
-              mobileAiOpen ? 'rotate-180' : ''
-            }`}
-          />
-        </button>
-        {mobileAiOpen && (
-          <div className="px-4 pb-4 pt-1 border-t border-[#DFE1E6] dark:border-[#38414A] space-y-2">
-            <p className="text-xs text-[#172B4D] dark:text-[#B6C2CF] leading-relaxed">
-              {aiSummary?.summary || 'Sin resumen disponible aún.'}
-            </p>
-            {aiSummary?.highlights && aiSummary.highlights.length > 0 && (
-              <ul className="space-y-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-                {aiSummary.highlights.map((item, idx) => (
-                  <li key={idx}>— {item}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-      </section>
     </div>
   );
 };

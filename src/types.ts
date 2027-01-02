@@ -7,7 +7,55 @@ export type TenantStatus = 'activo' | 'prueba' | 'suspendido';
 export type BillingStatus = 'en_prueba' | 'al_dia' | 'por_vencer' | 'vencido' | 'suspendido';
 export type BillingCycle = 'mensual' | 'anual';
 export type PaymentMethod = 'transferencia' | 'yape_plin' | 'tarjeta' | 'otro';
-export type PaymentStatus = 'pendiente_verificacion' | 'verificado' | 'rechazado';
+export type PaymentStatus = 'pendiente_verificacion' | 'revisado_soporte' | 'verificado' | 'rechazado';
+export type PaymentReviewOutcome = 'conforme' | 'observado';
+
+export interface LegalProviderProfile {
+  fullName: string;
+  businessType: string;
+  dni: string;
+  ruc: string;
+  address: string;
+  notificationEmail: string;
+  jurisdiction: string;
+}
+
+export type TenantContractStatus = 'pendiente_firma' | 'firmado';
+
+export interface TenantContractRecord {
+  contractCode: string;
+  version: string;
+  status: TenantContractStatus;
+  issuedAtIso: string;
+  signedAtIso?: string;
+  signerName?: string;
+  signerRole?: string;
+  signerDniMasked?: string;
+  signerEmailMasked?: string;
+  authMethod?: string;
+  documentHash?: string;
+  acceptedNda?: boolean;
+  acceptedDataProtection?: boolean;
+  acceptedServiceTerms?: boolean;
+  providerSnapshot: LegalProviderProfile;
+}
+
+export interface PlatformSupportAccount {
+  id: string;
+  fullName: string;
+  roleLabel: string;
+  email: string;
+  emailEnc?: string;
+  emailMasked?: string;
+  emailHash?: string;
+  phone?: string;
+  phoneEnc?: string;
+  phoneMasked?: string;
+  phoneHash?: string;
+  status: 'activo' | 'suspendido';
+  createdBy: string;
+  createdAtIso: string;
+}
 
 export type TenantStaffRole = 'rrhh' | 'lider';
 
@@ -16,7 +64,13 @@ export interface TenantStaffAccount {
   role: TenantStaffRole;
   fullName: string;
   email: string;
+  emailEnc?: string;
+  emailMasked?: string;
+  emailHash?: string;
   phone?: string;
+  phoneEnc?: string;
+  phoneMasked?: string;
+  phoneHash?: string;
   status: 'activo' | 'inactivo';
   createdBy: string;
   createdAtIso: string;
@@ -119,8 +173,13 @@ export interface ConsultoraTenant {
   managerEmailMasked?: string;
   managerPhoneMasked?: string;
   hrEmail: string;
+  hrEmailEnc?: string;
+  hrEmailMasked?: string;
+  hrEmailHash?: string;
   staffAccounts?: TenantStaffAccount[];
   reportConfig?: TenantReportConfig;
+  hrOnboarded?: boolean;
+  contract?: TenantContractRecord;
   createdAtIso: string;
   updatedAt?: unknown;
 }
@@ -132,6 +191,8 @@ export interface TenantPayment {
   plan: SaasPlan;
   billingCycle: BillingCycle;
   periodLabel: string;
+  periodStartIso?: string;
+  periodEndIso?: string;
   consultantCount?: number;
   amountUsd: number;
   exchangeRate: number;
@@ -144,8 +205,14 @@ export interface TenantPayment {
   receiptFileName?: string;
   receiptSizeKb?: number;
   status: PaymentStatus;
+  reviewedBy?: string;
+  reviewedAtIso?: string;
+  reviewOutcome?: PaymentReviewOutcome;
+  reviewNote?: string;
+  reviewAuthMethod?: string;
   verifiedBy?: string;
   verifiedAtIso?: string;
+  finalAuthMethod?: string;
   createdAtIso: string;
 }
 
@@ -414,7 +481,7 @@ export interface EmployeeRecord {
 }
 
 export interface OtpSession {
-  kind: 'platform_owner' | 'master_otp' | 'hr_otp' | 'leader_otp' | 'employee_otp';
+  kind: 'platform_owner' | 'platform_support' | 'master_otp' | 'hr_otp' | 'leader_otp' | 'employee_otp';
   tenantId: string;
   email: string;
   emailEnc?: string;
@@ -422,16 +489,17 @@ export interface OtpSession {
   employeeId?: string;
   anonymizedId: string;
   isPlatformOwner: boolean;
+  isPlatformSupport?: boolean;
   isMasterAdmin: boolean;
   isAdmin: boolean;
   isLeader: boolean;
   needsOnboarding: boolean;
+  memberships?: AccessMembership[];
 }
 
-export type AccessIndexRole = 'master' | 'rrhh' | 'lider_pm' | 'employee';
+export type AccessIndexRole = 'platform_support' | 'master' | 'rrhh' | 'lider_pm' | 'employee';
 
-export interface AccessIndexEntry {
-  ownerUid?: string;
+export interface AccessMembership {
   tenantId: string;
   tenantSlug: string;
   tenantName: string;
@@ -451,6 +519,11 @@ export interface AccessIndexEntry {
   squad?: string;
   standardDailyHours?: number;
   onboarded?: boolean;
+}
+
+export interface AccessIndexEntry extends AccessMembership {
+  ownerUid?: string;
+  memberships?: AccessMembership[];
   updatedAt?: unknown;
 }
 
@@ -464,5 +537,119 @@ export interface TenantDirectoryEntry {
   domains: string[];
   updatedAt?: unknown;
 }
+
+export interface PlanOverride {
+  label?: string;
+  monthlyFeeUsd?: number;
+  annualDiscountPct?: number;
+  trialDays?: number;
+  maxConsultants?: number;
+  maxClients?: number;
+  maxHrUsers?: number;
+  maxManagers?: number;
+  extraConsultantUsd?: number;
+  estimatedCostPerTenantUsd?: number;
+}
+
+export interface PlatformConfigDoc {
+  exchangeRate: number;
+  igvRatePercent: number;
+  defaultTrialDays: number;
+  defaultSiteOptions: string[];
+  planOverrides: Partial<Record<SaasPlan, PlanOverride>>;
+  legalProvider?: LegalProviderProfile;
+  updatedBy?: string;
+  updatedAtIso?: string;
+}
+
+export type PlatformAuditCategory =
+  | 'consultora'
+  | 'plan'
+  | 'pago'
+  | 'configuracion'
+  | 'acceso'
+  | 'contrato'
+  | 'soporte'
+  | 'gobierno'
+  | 'release';
+
+export interface PlatformAuditChange {
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface PlatformAuditEvent {
+  id: string;
+  ownerUid: string;
+  timestampIso: string;
+  actorEmail: string;
+  category: PlatformAuditCategory;
+  targetId: string;
+  targetLabel: string;
+  action: string;
+  reason: string;
+  changes: PlatformAuditChange[];
+  createdAt?: unknown;
+}
+
+export type IsoStandardCode = 'ISO_27001' | 'ISO_27701' | 'ISO_9001' | 'ISO_25010';
+export type IsoControlStatus = 'cumple' | 'en_progreso' | 'pendiente';
+
+export interface IsoControlRecord {
+  id: string;
+  standard: IsoStandardCode;
+  code: string;
+  domain: string;
+  title: string;
+  status: IsoControlStatus;
+  evidenceNote: string;
+  ardIds: string[];
+  updatedBy: string;
+  updatedAtIso: string;
+}
+
+export type ReleaseTicketEnv = 'qa' | 'production';
+export type ReleaseTicketStatus = 'en_qa' | 'aprobado_prod' | 'desplegado_prod' | 'rollback';
+
+export interface ReleaseTicketRecord {
+  id: string;
+  releaseVersion: string;
+  title: string;
+  targetEnv: ReleaseTicketEnv;
+  status: ReleaseTicketStatus;
+  ardIds: string[];
+  impactedProviders: string[];
+  firebaseRulesChanged: boolean;
+  envVarsChanged: boolean;
+  githubIssueUrl?: string;
+  summary: string;
+  rollbackPlan: string;
+  createdBy: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+}
+
+export type ArdAudienceRole = 'rrhh' | 'operaciones' | 'arquitectura';
+export type ArdItemStatus = 'activo' | 'archivado';
+
+export interface ArdRecord {
+  id: string;
+  code: string;
+  status: ArdItemStatus;
+  audience: ArdAudienceRole;
+  togafPhase: string;
+  isoStandards: IsoStandardCode[];
+  providers: string[];
+  title: string;
+  scenario: string;
+  solution: string;
+  hrBenefit: string;
+  technicalBacking: string;
+  isCustom?: boolean;
+  updatedBy?: string;
+  updatedAtIso?: string;
+}
+
 
 

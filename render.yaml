@@ -1,10 +1,8 @@
-# Render Blueprint for PulseCheck (DEV Ephemeral, QA release/*, PROD v*.*.*)
+# Render Blueprint for Kaypi — 3 Ambientes Fijos (Sin Previews Efímeros)
+# - DEV  (pulsecheck-dev):  rama `develop` · despliegue automático tras CI + verify:iso
+# - QA   (pulsecheck-qa):   rama `main`    · despliegue manual vía GitHub Actions
+# - PROD (pulsecheck-prod): tag  `v*.*.*`  · despliegue con compuerta de aprobación en GitHub Environment `production`
 # Docs: https://render.com/docs/blueprint-spec
-
-previews:
-  # Controlled previews: create ephemeral DEV environments only when triggered/labeled "preview"
-  generation: manual
-  expireAfterDays: 3
 
 services:
   - type: web
@@ -12,13 +10,12 @@ services:
     runtime: node
     region: oregon
     plan: free
-    branch: main
-    autoDeploy: true
+    branch: develop
+    # Desplegado automáticamente por .github/workflows/deploy-dev.yml tras pasar lint + eslint firestore.rules + verify:iso
+    autoDeploy: false
     healthCheckPath: /api/health
     buildCommand: npm install --include=dev && npm run build
     startCommand: NODE_ENV=production npx tsx server.ts
-    previews:
-      plan: free
     envVars:
       - fromGroup: pulsecheck-dev-env
       - key: NODE_ENV
@@ -26,7 +23,7 @@ services:
       - key: VITE_APP_ENV
         value: development
       - key: VITE_SUBDOMAIN_SUFFIX
-        value: ""
+        value: -dev
       - key: VITE_ENABLE_MOCKS
         value: "true"
 
@@ -36,7 +33,7 @@ services:
     region: oregon
     plan: starter
     branch: main
-    # Promoted exclusively by GitHub Actions on release/* branches using exact commit SHA
+    # Desplegado manualmente vía .github/workflows/deploy-qa-release.yml (workflow_dispatch) sobre rama main
     autoDeploy: false
     healthCheckPath: /api/health
     buildCommand: npm install --include=dev && npm run build
@@ -58,7 +55,7 @@ services:
     region: oregon
     plan: starter
     branch: main
-    # Promoted exclusively by GitHub Actions on immutable semantic tags (v*.*.*)
+    # Promovido exclusivamente por .github/workflows/deploy-prod-tag.yml mediante tags semánticos inmutables (v*.*.*)
     autoDeploy: false
     healthCheckPath: /api/health
     buildCommand: npm install --include=dev && npm run build
@@ -78,13 +75,9 @@ envVarGroups:
   - name: pulsecheck-dev-env
     envVars:
       - key: VITE_APP_NAME
-        value: PulseCheck
+        value: Kaypi
       - key: VITE_SAAS_BASE_DOMAIN
-        value: pulsecheck.pe
-      - key: GEMINI_MODEL
-        value: gemini-helium
-      - key: GEMINI_API_KEY
-        sync: false
+        value: kaypi.pe
       - key: PII_ENCRYPTION_KEY
         generateValue: true
       - key: VITE_FIREBASE_API_KEY
@@ -103,17 +96,17 @@ envVarGroups:
         sync: false
       - key: VITE_ADMIN_EMAILS
         sync: false
+      - key: PLATFORM_OWNER_EMAIL
+        sync: false
+      - key: PLATFORM_OWNER_KEY_HASH
+        sync: false
 
   - name: pulsecheck-qa-env
     envVars:
       - key: VITE_APP_NAME
-        value: PulseCheck
+        value: Kaypi
       - key: VITE_SAAS_BASE_DOMAIN
-        value: pulsecheck.pe
-      - key: GEMINI_MODEL
-        value: gemini-helium
-      - key: GEMINI_API_KEY
-        sync: false
+        value: kaypi.pe
       - key: PII_ENCRYPTION_KEY
         generateValue: true
       - key: VITE_FIREBASE_API_KEY
@@ -148,13 +141,9 @@ envVarGroups:
   - name: pulsecheck-prod-env
     envVars:
       - key: VITE_APP_NAME
-        value: PulseCheck
+        value: Kaypi
       - key: VITE_SAAS_BASE_DOMAIN
-        value: pulsecheck.pe
-      - key: GEMINI_MODEL
-        value: gemini-helium
-      - key: GEMINI_API_KEY
-        sync: false
+        value: kaypi.pe
       - key: PII_ENCRYPTION_KEY
         generateValue: true
       - key: VITE_FIREBASE_API_KEY

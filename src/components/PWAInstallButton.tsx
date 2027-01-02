@@ -40,7 +40,7 @@ export const PWAInstallButton: React.FC = () => {
             <div className="w-full max-w-sm rounded-lg bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6">
               <div className="flex items-center justify-between">
                 <h3 className="text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                  Instalar PulseCheck en iOS
+                  Instalar Kaypi en iOS
                 </h3>
                 <button
                   type="button"

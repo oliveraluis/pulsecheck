@@ -1,22 +1,33 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   Building2,
   Download,
+  FileSpreadsheet,
+  FileText,
   Laptop,
   Loader2,
   Lock,
+  MapPin,
   Plus,
   Search,
   ShieldCheck,
   Sparkles,
   UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import { APP_CONFIG } from '../config/appConfig';
 import { fetchExecutiveSummaryWithAI } from '../lib/aiClient';
 import { exportClientHoursCSV } from '../lib/firestoreService';
 import type { ParsedEmployeeInput } from '../lib/excelImport';
-import { SAAS_PLANS, getTrialStatus, isUnlimitedClients } from '../lib/saasPlans';
+import { lookupIdentifierHash } from '../lib/piiCrypto';
+import {
+  SAAS_PLANS,
+  checkEmailDomainAdvisory,
+  getTrialStatus,
+  isUnlimitedClients,
+} from '../lib/saasPlans';
 import type {
   AdjustmentRequest,
   AttendanceRecord,
@@ -52,6 +63,7 @@ interface AdminViewProps {
   decryptRole?: 'PLATFORM_OWNER' | 'ADMIN_MAESTRO' | 'ADMIN_RRHH';
   availableClients?: string[];
   availableSites?: string[];
+  openManualEmployeeSignal?: number;
   onAddSite: (payload: { name: string; type: SiteType; city: string; radiusMeters: number }) => Promise<void>;
   onImportEmployees: (rows: ParsedEmployeeInput[]) => Promise<void>;
   onUpdateCollaboratorTemplate?: (patch: CollaboratorTemplatePatch) => void;
@@ -62,8 +74,9 @@ interface AdminViewProps {
     fullName: string;
     email: string;
     phone?: string;
-  }) => void;
+  }) => void | Promise<void>;
   onToggleStaffStatus?: (staffId: string) => void;
+  onOpenContract?: () => void;
 }
 
 const SHARE_WIDTH_STEPS = [
@@ -95,6 +108,8 @@ function shareWidthClass(pct: number): string {
   return SHARE_WIDTH_STEPS[clamped / 5] || 'w-0';
 }
 
+type AdminSectionTab = 'colaboradores' | 'equipo' | 'reportes' | 'sedes' | 'auditoria';
+
 export const AdminView: React.FC<AdminViewProps> = ({
   tenant,
   tenantName,
@@ -110,6 +125,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   decryptRole,
   availableClients,
   availableSites,
+  openManualEmployeeSignal = 0,
   onAddSite,
   onImportEmployees,
   onUpdateCollaboratorTemplate,
@@ -117,7 +133,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
   onAuditPiiReveal,
   onAddStaffAccount,
   onToggleStaffStatus,
+  onOpenContract,
 }) => {
+  const [activeTab, setActiveTab] = useState<AdminSectionTab>(
+    isMasterAdmin ? 'equipo' : 'colaboradores'
+  );
   const [showSiteForm, setShowSiteForm] = useState(false);
   const [siteName, setSiteName] = useState('');
   const [siteType, setSiteType] = useState<SiteType>('cliente');
@@ -132,6 +152,17 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [staffEmail, setStaffEmail] = useState('');
   const [staffPhone, setStaffPhone] = useState('');
   const [staffError, setStaffError] = useState('');
+
+  useEffect(() => {
+    if (openManualEmployeeSignal > 0) {
+      setActiveTab('colaboradores');
+    }
+  }, [openManualEmployeeSignal]);
+
+  const staffDomainAdvisory = useMemo(
+    () => checkEmailDomainAdvisory(staffEmail, tenant?.domains || []),
+    [staffEmail, tenant?.domains]
+  );
 
   const [auditSearch, setAuditSearch] = useState('');
   const [auditFilter, setAuditFilter] = useState<'TODOS' | 'INTEGRO' | 'AJUSTE_AUDITADO' | 'OBSERVADO'>('TODOS');
@@ -300,7 +331,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     return activeFromStaff + legacyHr;
   }, [staffList, tenant?.hrEmail]);
 
-  const handleCreateStaff = (e: React.FormEvent) => {
+  const handleCreateStaff = async (e: React.FormEvent) => {
     e.preventDefault();
     setStaffError('');
     if (!tenant || !onAddStaffAccount) return;
@@ -318,10 +349,16 @@ export const AdminView: React.FC<AdminViewProps> = ({
       setStaffError('Ingresa un correo corporativo válido.');
       return;
     }
+    const emailHash = await lookupIdentifierHash(cleanEmail);
     if (
       cleanEmail === tenant.managerEmail.toLowerCase() ||
-      staffList.some((s) => s.email.toLowerCase() === cleanEmail) ||
-      (tenant.hrEmail && tenant.hrEmail.toLowerCase() === cleanEmail)
+      staffList.some(
+        (s) =>
+          (emailHash && s.emailHash === emailHash) ||
+          (!s.email.includes('•') && s.email.toLowerCase() === cleanEmail)
+      ) ||
+      (emailHash && tenant.hrEmailHash === emailHash) ||
+      (tenant.hrEmail && !tenant.hrEmail.includes('•') && tenant.hrEmail.toLowerCase() === cleanEmail)
     ) {
       setStaffError('Ese correo ya está asignado en el equipo de gestión de esta consultora.');
       return;
@@ -335,7 +372,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       return;
     }
 
-    onAddStaffAccount({
+    await onAddStaffAccount({
       role: staffRole,
       fullName: cleanName,
       email: cleanEmail,
@@ -348,75 +385,38 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setShowStaffForm(false);
   };
 
+  const adminTabs: Array<{
+    id: AdminSectionTab;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    ...(isMasterAdmin && tenant && onAddStaffAccount
+      ? [{ id: 'equipo' as const, label: 'Equipo RR.HH. / Líderes', icon: ShieldCheck }]
+      : []),
+    { id: 'colaboradores', label: `Colaboradores (${consultantMembersCount})`, icon: Users },
+    { id: 'reportes', label: 'Reportes y facturación', icon: FileSpreadsheet },
+    { id: 'sedes', label: `Sedes (${sites.length})`, icon: MapPin },
+    { id: 'auditoria', label: 'Auditoría', icon: Lock },
+  ];
+
+  const effectiveTab: AdminSectionTab = adminTabs.some((t) => t.id === activeTab)
+    ? activeTab
+    : adminTabs[0].id;
+
   return (
-    <div className="space-y-4 sm:space-y-6">
-      {/* Mobile Compact HR Summary (2x2 KPIs + single-line plan info) */}
-      <section className="md:hidden space-y-3">
-        <div className="grid grid-cols-2 gap-3">
-          <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5">
-            <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Consultores</p>
-            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
-              {consultantMembersCount}
-              {tenant ? (
-                <span className="text-xs font-normal text-[#5E6C84] dark:text-[#8C9BAB]">
-                  /{tenant.maxConsultants}
-                </span>
-              ) : null}
-            </p>
-          </div>
-          <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5">
-            <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">En jornada hoy</p>
-            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#00875A] dark:text-[#4BCE97]">
-              {activeConsultantsCount}
-            </p>
-          </div>
-          <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5">
-            <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Horas semana</p>
-            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
-              {totalHours.toFixed(1)}h
-            </p>
-          </div>
-          <div className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-3.5">
-            <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB]">Ajustes pend.</p>
-            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-[#FF991F] dark:text-[#F5CD47]">
-              {pendingAdjustments}
-            </p>
-          </div>
-        </div>
-
-        {tenant && trialInfo && planSpec && (
-          <p className="px-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-            <span className="font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-              Plan {planSpec.label}
-            </span>
-            {' · '}
-            <span
-              className={
-                trialInfo.expired
-                  ? 'text-[#DE350B] dark:text-[#F87168] font-medium'
-                  : trialInfo.isFreemium || trialInfo.expiringSoon
-                    ? 'text-[#FF991F] dark:text-[#F5CD47] font-medium'
-                    : 'text-[#00875A] dark:text-[#4BCE97] font-medium'
-              }
-            >
-              {trialInfo.label}
-            </span>
-          </p>
-        )}
-      </section>
-
-      {/* Desktop Live SaaS Plan & Quota Strip */}
+    <div className="space-y-5">
+      {/* Compact Plan & Quota Strip */}
       {tenant && trialInfo && planSpec && (
         <section
-          className={`hidden md:flex rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border px-5 py-3.5 flex-row items-center justify-between gap-2 text-xs ${
+          className={`rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
             trialInfo.expired
-              ? 'border-[#DE350B]/50 dark:border-[#F87168]/50'
+              ? 'border-[#DE350B]/40 dark:border-[#F87168]/50'
               : trialInfo.isFreemium
-                ? 'border-[#FF991F]/50 dark:border-[#F5CD47]/40'
-                : 'border-[#DFE1E6] dark:border-[#38414A]'
+                ? 'border-[#FF991F]/40 dark:border-[#F5CD47]/40'
+                : 'border-[#E4E6EB] dark:border-[#38414A]'
           }`}
         >
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#172B4D] dark:text-[#B6C2CF]">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#172B4D] dark:text-[#E2E8F0]">
             <span className="font-semibold">Plan {planSpec.label}</span>
             <span className="text-[#5E6C84] dark:text-[#8C9BAB]" aria-hidden="true">·</span>
             <span
@@ -424,7 +424,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 trialInfo.expired
                   ? 'text-[#DE350B] dark:text-[#F87168]'
                   : trialInfo.isFreemium || trialInfo.expiringSoon
-                    ? 'text-[#FF991F] dark:text-[#F5CD47]'
+                    ? 'text-[#B36B00] dark:text-[#F5CD47]'
                     : 'text-[#00875A] dark:text-[#4BCE97]'
               }`}
             >
@@ -434,39 +434,79 @@ export const AdminView: React.FC<AdminViewProps> = ({
             <span className="font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
               {consultantMembersCount}/{tenant.maxConsultants} consultores
             </span>
-            <span className="text-[#5E6C84] dark:text-[#8C9BAB]" aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
+            <span className="hidden sm:inline text-[#5E6C84] dark:text-[#8C9BAB]" aria-hidden="true">·</span>
+            <span className="hidden sm:inline font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
+              {activeConsultantsCount} en jornada hoy
+            </span>
+            <span className="hidden md:inline text-[#5E6C84] dark:text-[#8C9BAB]" aria-hidden="true">·</span>
+            <span className="hidden md:inline font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
               {isUnlimitedClients(tenant.maxClients)
                 ? `${distinctClientSitesCount} clientes · Ilimitados`
                 : `${distinctClientSitesCount}/${tenant.maxClients} ${tenant.maxClients === 1 ? 'cliente' : 'clientes'}`}
             </span>
-            <span className="text-[#5E6C84] dark:text-[#8C9BAB]" aria-hidden="true">·</span>
-            <span className="font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
-              +{tenant.maxHrUsers} RR.HH. / +{tenant.maxManagers} Ger.
-            </span>
           </div>
-          {trialInfo.expired && (
-            <span className="text-[11px] font-medium text-[#DE350B] dark:text-[#F87168]">
-              Solo lectura · Activa un plan en Backoffice
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {trialInfo.expired && (
+              <span className="text-[11px] font-medium text-[#DE350B] dark:text-[#F87168]">
+                Solo lectura · Prueba vencida
+              </span>
+            )}
+            {tenant.contract && onOpenContract && (
+              <button
+                type="button"
+                onClick={onOpenContract}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-2.5 py-1 text-[11px] font-medium text-[#172B4D] dark:text-[#E2E8F0] hover:bg-[#EBECF0] dark:hover:bg-[#2C333A] transition whitespace-nowrap shrink-0"
+              >
+                <FileText className="h-3.5 w-3.5 text-[#0052CC] dark:text-[#579DFF]" />
+                {tenant.contract.status === 'firmado'
+                  ? 'Contrato SaaS + NDA (Firmado)'
+                  : 'Contrato SaaS + NDA (Pendiente)'}
+              </button>
+            )}
+          </div>
         </section>
       )}
 
-      {/* Master Admin Only: Tenant Governance — Provision RR.HH. & Líderes / PM */}
-      {isMasterAdmin && tenant && onAddStaffAccount && (
-        <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
-          <div className="px-4 sm:px-6 py-4 border-b border-[#DFE1E6] dark:border-[#38414A] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {/* Focused Workspace Tabs */}
+      <nav
+        aria-label="Módulos de gestión"
+        className="flex items-center gap-1 rounded-xl bg-[#F0F2F5] dark:bg-[#1D2125] p-1 border border-[#E4E6EB] dark:border-[#38414A] overflow-x-auto"
+      >
+        {adminTabs.map((item) => {
+          const Icon = item.icon;
+          const isActive = effectiveTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium transition whitespace-nowrap shrink-0 min-h-[36px] ${
+                isActive
+                  ? 'bg-[#FFFFFF] dark:bg-[#22272B] text-[#0052CC] dark:text-[#579DFF] shadow-[0_1px_2px_rgba(9,30,66,0.06)]'
+                  : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#E2E8F0]'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {item.label}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* TAB: EQUIPO DE GESTIÓN (Gerente / Admin Maestro only) */}
+      {effectiveTab === 'equipo' && isMasterAdmin && tenant && onAddStaffAccount && (
+        <section className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] overflow-hidden">
+          <div className="px-4 sm:px-6 py-4 border-b border-[#E4E6EB] dark:border-[#38414A] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0052CC] dark:text-[#579DFF]">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-[#0052CC] dark:text-[#579DFF]">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                <span>Gobernanza Admin Maestro</span>
+                <span>Administración de accesos</span>
               </div>
-              <h2 className="mt-0.5 text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                Equipo de gestión (RR.HH. y Líderes / PM)
+              <h2 className="mt-0.5 text-sm font-semibold text-[#172B4D] dark:text-[#E2E8F0]">
+                Equipo de gestión (RR.HH. y Líderes)
               </h2>
               <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
-                Habilita cuentas RR.HH. ({activeHrCount}/{tenant.maxHrUsers} cupo) para que den de alta a los colaboradores, o Líderes para aprobar solicitudes.
+                Habilita cuentas de RR.HH. ({activeHrCount}/{tenant.maxHrUsers} cupo) o Líderes para aprobar solicitudes.
               </p>
             </div>
             <button
@@ -546,6 +586,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   Alta
                 </button>
               </div>
+              {staffDomainAdvisory.mismatch && (
+                <div className="sm:col-span-12 rounded-lg border border-[#FF991F]/40 bg-[#FF991F]/8 px-3 py-2 text-[11px] text-[#974F0C] dark:text-[#F5CD47] flex items-start gap-2">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <span>{staffDomainAdvisory.message}</span>
+                </div>
+              )}
               {staffError && (
                 <p className="sm:col-span-12 text-xs text-[#DE350B] dark:text-[#F87168]">{staffError}</p>
               )}
@@ -615,51 +661,55 @@ export const AdminView: React.FC<AdminViewProps> = ({
         </section>
       )}
 
-      {/* Searchable Employee Roster (Compact cards + manual add on mobile; Full table + Excel on desktop) */}
-      <EmployeeDirectorySection
-        employees={employees}
-        isAdminUser={isAdminUser}
-        decryptRole={decryptRole}
-        availableClients={availableClients}
-        availableSites={availableSites}
-        planLabel={planSpec?.label}
-        maxConsultants={tenant?.maxConsultants}
-        currentConsultants={consultantMembersCount}
-        trialExpired={trialInfo?.expired}
-        onImportEmployees={onImportEmployees}
-        onUpdateCollaboratorTemplate={onUpdateCollaboratorTemplate}
-        onAuditPiiReveal={onAuditPiiReveal}
-      />
+      {/* TAB: COLABORADORES */}
+      {effectiveTab === 'colaboradores' && (
+        <EmployeeDirectorySection
+          employees={employees}
+          isAdminUser={isAdminUser}
+          decryptRole={decryptRole}
+          availableClients={availableClients}
+          availableSites={availableSites}
+          tenantDomains={tenant?.domains || []}
+          openManualSignal={openManualEmployeeSignal}
+          planLabel={planSpec?.label}
+          maxConsultants={tenant?.maxConsultants}
+          currentConsultants={consultantMembersCount}
+          trialExpired={trialInfo?.expired}
+          onImportEmployees={onImportEmployees}
+          onUpdateCollaboratorTemplate={onUpdateCollaboratorTemplate}
+          onAuditPiiReveal={onAuditPiiReveal}
+        />
+      )}
 
-      {/* Desktop-Only: HR Monthly Reports Hub (Specific + General + Peru Holidays + Excel .xlsx) */}
-      <HrReportsSection
-        tenant={tenant}
-        tenantName={tenantName || APP_CONFIG.tenantName}
-        members={members}
-        employees={employees}
-        attendance={attendance}
-        leaves={leaves}
-        isAdminUser={isAdminUser}
-        onUpdateReportConfig={onUpdateReportConfig}
-      />
+      {/* TAB: REPORTES Y FACTURACIÓN */}
+      {effectiveTab === 'reportes' && (
+        <div className="space-y-5">
+          <HrReportsSection
+            tenant={tenant}
+            tenantName={tenantName || APP_CONFIG.tenantName}
+            members={members}
+            employees={employees}
+            attendance={attendance}
+            leaves={leaves}
+            isAdminUser={isAdminUser}
+            onUpdateReportConfig={onUpdateReportConfig}
+          />
 
-      {/* Mobile Desktop-Only Operations Hint */}
-      <section className="md:hidden rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-4 flex items-start gap-3">
-        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125]">
-          <Laptop className="h-4 w-4 text-[#0052CC] dark:text-[#579DFF]" />
-        </span>
-        <div className="min-w-0">
-          <p className="text-xs font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-            Reportes Excel y gestión masiva en escritorio
-          </p>
-          <p className="mt-0.5 text-xs text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
-            Abre PulseCheck desde tu laptop para exportar los reportes mensuales Excel (específico y general), configurar feriados, importar padrón o revisar el Audit Log completo.
-          </p>
-        </div>
-      </section>
+          <section className="md:hidden rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-4 flex items-start gap-3">
+            <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125]">
+              <Laptop className="h-4 w-4 text-[#0052CC] dark:text-[#579DFF]" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
+                Exportación Excel desde escritorio
+              </p>
+              <p className="mt-0.5 text-xs text-[#5E6C84] dark:text-[#8C9BAB] leading-relaxed">
+                Abre Kaypi en tu laptop para descargar los reportes mensuales Excel y configurar feriados.
+              </p>
+            </div>
+          </section>
 
-      {/* Desktop-Only: Executive AI Summary + Billing CSV Export */}
-      <section className="hidden md:block rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-6 space-y-5">
+          <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-5 sm:p-6 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
@@ -736,10 +786,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
             )}
           </div>
         )}
-      </section>
+          </section>
+        </div>
+      )}
 
-      {/* Desktop-Only: Sites & Geofences */}
-      <section className="hidden md:block rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
+      {/* TAB: SEDES Y GEOCERCAS */}
+      {effectiveTab === 'sedes' && (
+      <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 border-b border-[#DFE1E6] dark:border-[#38414A]">
           <div>
             <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
@@ -873,9 +926,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
           </table>
         </div>
       </section>
+      )}
 
-      {/* Desktop-Only: Immutable Audit Log */}
-      <section className="hidden md:block rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
+      {/* TAB: AUDITORÍA */}
+      {effectiveTab === 'auditoria' && (
+      <section className="rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 px-6 py-4 border-b border-[#DFE1E6] dark:border-[#38414A]">
           <div>
             <div className="flex items-center gap-2">
@@ -986,6 +1041,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
           </table>
         </div>
       </section>
+      )}
     </div>
   );
 };

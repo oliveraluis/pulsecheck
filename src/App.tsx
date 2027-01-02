@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
-  Activity,
   CheckCircle2,
   ClipboardCheck,
   Database,
@@ -16,12 +15,18 @@ import { AccessScreen } from './components/AccessScreen';
 import { AdminView } from './components/AdminView';
 import { BiometricModal, type CheckInVerificationMeta } from './components/BiometricModal';
 import { CollaboratorView } from './components/CollaboratorView';
+import { ContractModal, type SignedContractPayload } from './components/ContractModal';
 import type { CollaboratorTemplatePatch } from './components/EmployeeDirectorySection';
+import {
+  HrOnboardingModal,
+  type HrOnboardingFinishAction,
+} from './components/HrOnboardingModal';
 import { JustificationModal } from './components/JustificationModal';
+import { KaypiLogoMark } from './components/KaypiLogoMark';
 import { LeaderView } from './components/LeaderView';
 import { LeaveRequestModal } from './components/LeaveRequestModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { OnboardingModal } from './components/OnboardingModal';
+import { OnboardingModal, type OnboardingCompletionPayload } from './components/OnboardingModal';
 import { PlatformBackofficeView, type NewConsultoraInput } from './components/PlatformBackofficeView';
 import { PublicLandingView, type NewLeadInput } from './components/PublicLandingView';
 import { ShiftCloseModal, type ShiftCloseConfirmPayload } from './components/ShiftCloseModal';
@@ -38,25 +43,39 @@ import type { ParsedEmployeeInput } from './lib/excelImport';
 import { clearTrustedDevice, getTrustedDevice } from './lib/deviceAuth';
 import { auth, googleProvider, isQuotaError, testConnection } from './lib/firebase';
 import {
+  appendPlatformAuditLog,
   checkDemoSeeded,
   createSiteLocation,
   ensureOwnMemberProfile,
   formatTimeDisplay,
   importEmployeesBatchToFirestore,
   makeSafeId,
+  migrateLegacyEmployeeDirectoryToEncryptedOnly,
   recordCheckIn,
   recordCheckOut,
   resolveCrossDeviceTenant,
   reviewAdjustmentRequest,
+  saveArdItemToFirestore,
+  saveIsoControlToFirestore,
+  savePlatformConfigToFirestore,
+  savePlatformSupportToFirestore,
+  saveReleaseTicketToFirestore,
   saveTenantPaymentToFirestore,
   saveTenantToFirestore,
   seedDemoWorkspace,
   subscribeAdjustments,
+  subscribeArdItems,
   subscribeAttendance,
   subscribeAuditLogs,
   subscribeEmployeeDirectory,
+  subscribeIsoControls,
+  subscribePlatformAuditLogs,
+  subscribePlatformConfig,
+  subscribePlatformSupport,
+  subscribeReleaseTickets,
   subscribeSites,
   subscribeTeamMembers,
+  subscribeTenantPayments,
   subscribeTenants,
   submitAdjustmentRequest,
   syncCrossDeviceDirectory,
@@ -64,6 +83,13 @@ import {
   type SyncAccessIndexInput,
   type SyncTenantDirectoryInput,
 } from './lib/firestoreService';
+import {
+  DEFAULT_ARD_RECORDS,
+  DEFAULT_ISO_CONTROLS,
+  mergeArdItemsWithDefaults,
+  mergeIsoControlsWithDefaults,
+} from './lib/governanceCatalog';
+import { createInitialTenantContract, normalizeLegalProvider } from './lib/legalContract';
 import {
   encryptPiiBatch,
   maskBirthDateLocal,
@@ -74,12 +100,15 @@ import {
 import {
   CORPORATIVO_BASE_SEATS,
   DEFAULT_SIMULATOR_CONFIG,
+  DEFAULT_USD_TO_PEN,
+  IGV_RATE_PERCENT,
   SAAS_PLANS,
   UNLIMITED_CLIENTS,
   calculatePlanMonthlyBaseUsd,
   createDefaultPayments,
   getTrialStatus,
   isUnlimitedClients,
+  resolveEffectivePlans,
 } from './lib/saasPlans';
 import {
   SAAS_PLAN_DEFAULTS,
@@ -99,20 +128,32 @@ import {
 import {
   ADMIN_EMAILS,
   type AccessIndexEntry,
+  type AccessMembership,
   type AdjustmentRequest,
   type AiEngineSource,
+  type ArdRecord,
   type AttendanceRecord,
   type AuditLogEvent,
   type ConsultoraTenant,
   type CostSimulatorConfig,
   type EmployeeRecord,
+  type IsoControlRecord,
+  type IsoControlStatus,
   type JustificationCategory,
   type LeadStatus,
   type LeaveRequest,
   type LeaveType,
   type OtpSession,
+  type PaymentReviewOutcome,
   type PaymentStatus,
+  type PlanOverride,
+  type PlatformAuditCategory,
+  type PlatformAuditChange,
+  type PlatformAuditEvent,
+  type PlatformConfigDoc,
+  type PlatformSupportAccount,
   type PreferredVerification,
+  type ReleaseTicketRecord,
   type RequesterGovernanceRole,
   type SaasPlan,
   type SiteLocation,
@@ -135,9 +176,90 @@ const LS_SAAS_WORKSPACES_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_workspaces_
 const LS_SAAS_PAYMENTS_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_payments_v1`;
 const LS_SAAS_LEADS_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_leads_v1`;
 const LS_SAAS_SIMULATOR_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_simulator_v1`;
+const LS_SAAS_PLATFORM_CONFIG_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_platform_config_v1`;
+const LS_SAAS_PLATFORM_AUDIT_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_platform_audit_v1`;
+const LS_SAAS_SUPPORT_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_support_v1`;
+const LS_SAAS_ISO_CONTROLS_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_iso_controls_v1`;
+const LS_SAAS_RELEASE_TICKETS_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_release_tickets_v1`;
+const LS_SAAS_ARD_ITEMS_KEY = `pulsecheck_${APP_CONFIG.appEnv}_saas_ard_items_v1`;
 const LS_ACTIVE_TENANT_KEY = `pulsecheck_${APP_CONFIG.appEnv}_active_tenant_v1`;
 const LS_SITE_KEY = `pulsecheck_${APP_CONFIG.appEnv}_selected_site_v1`;
 const LS_OTP_SESSION_KEY = `pulsecheck_${APP_CONFIG.appEnv}_otp_session_v1`;
+
+function createDefaultPlatformConfig(): PlatformConfigDoc {
+  return {
+    exchangeRate: DEFAULT_USD_TO_PEN,
+    igvRatePercent: IGV_RATE_PERCENT,
+    defaultTrialDays: 30,
+    defaultSiteOptions: [...APP_CONFIG.defaultSiteOptions],
+    planOverrides: {},
+    legalProvider: normalizeLegalProvider(undefined),
+  };
+}
+
+function loadPlatformConfig(): PlatformConfigDoc {
+  const fallback = createDefaultPlatformConfig();
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(LS_SAAS_PLATFORM_CONFIG_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PlatformConfigDoc>;
+      return {
+        exchangeRate:
+          typeof parsed.exchangeRate === 'number' && parsed.exchangeRate >= 1 && parsed.exchangeRate <= 20
+            ? parsed.exchangeRate
+            : fallback.exchangeRate,
+        igvRatePercent:
+          typeof parsed.igvRatePercent === 'number' && parsed.igvRatePercent >= 0 && parsed.igvRatePercent <= 40
+            ? parsed.igvRatePercent
+            : fallback.igvRatePercent,
+        defaultTrialDays:
+          typeof parsed.defaultTrialDays === 'number' && parsed.defaultTrialDays >= 1
+            ? parsed.defaultTrialDays
+            : fallback.defaultTrialDays,
+        defaultSiteOptions:
+          Array.isArray(parsed.defaultSiteOptions) && parsed.defaultSiteOptions.length > 0
+            ? parsed.defaultSiteOptions
+            : fallback.defaultSiteOptions,
+        planOverrides: parsed.planOverrides || {},
+        legalProvider: normalizeLegalProvider(parsed.legalProvider),
+        updatedBy: parsed.updatedBy,
+        updatedAtIso: parsed.updatedAtIso,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
+function loadPlatformSupport(): PlatformSupportAccount[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LS_SAAS_SUPPORT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as PlatformSupportAccount[];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
+function loadPlatformAuditLogs(): PlatformAuditEvent[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LS_SAAS_PLATFORM_AUDIT_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as PlatformAuditEvent[];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
 
 function normalizeTenant(raw: Partial<ConsultoraTenant>): ConsultoraTenant {
   const rawPlan = String(raw.plan || 'freemium');
@@ -200,6 +322,8 @@ function normalizeTenant(raw: Partial<ConsultoraTenant>): ConsultoraTenant {
     hrEmail: typeof raw.hrEmail === 'string' ? raw.hrEmail : '',
     staffAccounts: Array.isArray(raw.staffAccounts) ? raw.staffAccounts : [],
     reportConfig: raw.reportConfig,
+    hrOnboarded: raw.hrOnboarded,
+    contract: raw.contract || createInitialTenantContract(raw.slug || 'tenant'),
     createdAtIso: createdIso,
   };
 }
@@ -218,7 +342,7 @@ function loadSaasTenants(): ConsultoraTenant[] {
   } catch {
     // ignore storage errors
   }
-  return defaults;
+  return defaults.map((t) => normalizeTenant(t));
 }
 
 function loadSaasPayments(): TenantPayment[] {
@@ -327,6 +451,52 @@ function loadSaasLeads(): TenantLead[] {
   return [];
 }
 
+function loadIsoControls(): IsoControlRecord[] {
+  if (typeof window === 'undefined') return DEFAULT_ISO_CONTROLS;
+  try {
+    const raw = window.localStorage.getItem(LS_SAAS_ISO_CONTROLS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return mergeIsoControlsWithDefaults(parsed as IsoControlRecord[]);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_ISO_CONTROLS;
+}
+
+function loadReleaseTickets(): ReleaseTicketRecord[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(LS_SAAS_RELEASE_TICKETS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as ReleaseTicketRecord[];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
+function loadArdItems(): ArdRecord[] {
+  if (typeof window === 'undefined') return DEFAULT_ARD_RECORDS;
+  try {
+    const raw = window.localStorage.getItem(LS_SAAS_ARD_ITEMS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return mergeArdItemsWithDefaults(parsed as ArdRecord[]);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_ARD_RECORDS;
+}
+
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -337,6 +507,20 @@ export default function App() {
   const [payments, setPayments] = useState<TenantPayment[]>(() => loadSaasPayments());
   const [leads, setLeads] = useState<TenantLead[]>(() => loadSaasLeads());
   const [simulatorConfig, setSimulatorConfig] = useState<CostSimulatorConfig>(() => loadSimulatorConfig());
+  const [platformConfig, setPlatformConfig] = useState<PlatformConfigDoc>(() => loadPlatformConfig());
+  const [platformAuditLogs, setPlatformAuditLogs] = useState<PlatformAuditEvent[]>(() => loadPlatformAuditLogs());
+  const [platformStaff, setPlatformStaff] = useState<PlatformSupportAccount[]>(() => loadPlatformSupport());
+  const [isoControls, setIsoControls] = useState<IsoControlRecord[]>(() => loadIsoControls());
+  const [releaseTickets, setReleaseTickets] = useState<ReleaseTicketRecord[]>(() => loadReleaseTickets());
+  const [ardItems, setArdItems] = useState<ArdRecord[]>(() => loadArdItems());
+  const [viewingContractTenantId, setViewingContractTenantId] = useState<string | null>(null);
+  const [openManualEmployeeSignal, setOpenManualEmployeeSignal] = useState(0);
+  const [hrOnboardingDismissed, setHrOnboardingDismissed] = useState(false);
+
+  const effectivePlans = useMemo(
+    () => resolveEffectivePlans(platformConfig.planOverrides),
+    [platformConfig.planOverrides]
+  );
   const [unauthView, setUnauthView] = useState<'landing' | 'login' | 'not_found'>(() => {
     const ctx = resolveSubdomainContext(loadSaasTenants());
     if (ctx.kind === 'not_found') return 'not_found';
@@ -392,7 +576,7 @@ export default function App() {
         const raw = window.localStorage.getItem(LS_OTP_SESSION_KEY);
         if (raw) {
           const parsed = JSON.parse(raw) as OtpSession;
-          if (parsed.isPlatformOwner) return 'backoffice';
+          if (parsed.isPlatformOwner || parsed.isPlatformSupport) return 'backoffice';
           if (parsed.isMasterAdmin) return 'lider';
           if (parsed.isAdmin) return 'admin';
           if (parsed.isLeader) return 'lider';
@@ -470,6 +654,13 @@ export default function App() {
     }
     return false;
   }, [user, otpSession]);
+
+  const isPlatformSupportUser = useMemo(
+    () => Boolean(otpSession?.isPlatformSupport) && !isPlatformOwnerUser,
+    [otpSession, isPlatformOwnerUser]
+  );
+
+  const hasBackofficeAccess = isPlatformOwnerUser || isPlatformSupportUser;
 
   const isMasterAdminUser = useMemo(() => {
     if (isPlatformOwnerUser) return true;
@@ -568,6 +759,30 @@ export default function App() {
   }, [simulatorConfig]);
 
   useEffect(() => {
+    window.localStorage.setItem(LS_SAAS_PLATFORM_CONFIG_KEY, JSON.stringify(platformConfig));
+  }, [platformConfig]);
+
+  useEffect(() => {
+    window.localStorage.setItem(LS_SAAS_PLATFORM_AUDIT_KEY, JSON.stringify(platformAuditLogs.slice(0, 200)));
+  }, [platformAuditLogs]);
+
+  useEffect(() => {
+    window.localStorage.setItem(LS_SAAS_SUPPORT_KEY, JSON.stringify(platformStaff));
+  }, [platformStaff]);
+
+  useEffect(() => {
+    window.localStorage.setItem(LS_SAAS_ISO_CONTROLS_KEY, JSON.stringify(isoControls));
+  }, [isoControls]);
+
+  useEffect(() => {
+    window.localStorage.setItem(LS_SAAS_RELEASE_TICKETS_KEY, JSON.stringify(releaseTickets.slice(0, 60)));
+  }, [releaseTickets]);
+
+  useEffect(() => {
+    window.localStorage.setItem(LS_SAAS_ARD_ITEMS_KEY, JSON.stringify(ardItems));
+  }, [ardItems]);
+
+  useEffect(() => {
     window.localStorage.setItem(LS_SAAS_LEADS_KEY, JSON.stringify(leads));
   }, [leads]);
 
@@ -587,18 +802,30 @@ export default function App() {
     }
   }, [otpSession]);
 
-  // Enforce role restriction based on least privilege
+  // Enforce strict role separation based on least privilege
   useEffect(() => {
-    if (role === 'backoffice' && !isPlatformOwnerUser) {
+    if (hasBackofficeAccess) {
+      if (role !== 'backoffice') setRole('backoffice');
+      return;
+    }
+    if (role === 'backoffice') {
       setRole(isAdminUser ? 'admin' : isLeaderUser ? 'lider' : 'colaborador');
       return;
     }
-    if (otpSession && !otpSession.isPlatformOwner && !otpSession.isAdmin && !otpSession.isLeader) {
+    if (isAdminUser && !isMasterAdminUser && role !== 'admin') {
+      setRole('admin');
+      return;
+    }
+    if (isMasterAdminUser && role === 'colaborador') {
+      setRole('admin');
+      return;
+    }
+    if (!isAdminUser && !isLeaderUser && role !== 'colaborador') {
       setRole('colaborador');
-    } else if (otpSession && otpSession.isLeader && !otpSession.isAdmin && !otpSession.isPlatformOwner && role === 'admin') {
+    } else if (isLeaderUser && !isAdminUser && role === 'admin') {
       setRole('lider');
     }
-  }, [otpSession, role, isPlatformOwnerUser, isAdminUser, isLeaderUser]);
+  }, [otpSession, role, hasBackofficeAccess, isMasterAdminUser, isAdminUser, isLeaderUser]);
 
   // Test Firestore connectivity once on boot
   useEffect(() => {
@@ -639,6 +866,9 @@ export default function App() {
           user.uid,
           user.displayName || user.email?.split('@')[0] || 'Consultor'
         );
+        if (isAdminUser) {
+          void migrateLegacyEmployeeDirectoryToEncryptedOnly();
+        }
       } catch (err) {
         if (!cancelled) {
           setFirestoreBannerError(
@@ -690,8 +920,24 @@ export default function App() {
               const existing = byId.get(rt.id);
               const mergedStaff = (() => {
                 const map = new Map<string, TenantStaffAccount>();
-                for (const s of existing?.staffAccounts || []) map.set(s.email.toLowerCase(), s);
-                for (const s of rt.staffAccounts || []) map.set(s.email.toLowerCase(), s);
+                const keyFor = (s: TenantStaffAccount) =>
+                  s.id || s.emailHash || s.email.toLowerCase();
+                for (const s of existing?.staffAccounts || []) map.set(keyFor(s), s);
+                for (const s of rt.staffAccounts || []) {
+                  const k = keyFor(s);
+                  const prevS = map.get(k);
+                  map.set(k, {
+                    ...(prevS || {}),
+                    ...s,
+                    email: prevS?.email && !prevS.email.includes('•') ? prevS.email : s.email || s.emailMasked || '',
+                    emailEnc: s.emailEnc || prevS?.emailEnc,
+                    emailMasked: s.emailMasked || prevS?.emailMasked,
+                    emailHash: s.emailHash || prevS?.emailHash,
+                    phoneEnc: s.phoneEnc || prevS?.phoneEnc,
+                    phoneMasked: s.phoneMasked || prevS?.phoneMasked,
+                    phoneHash: s.phoneHash || prevS?.phoneHash,
+                  });
+                }
                 return Array.from(map.values());
               })();
               byId.set(
@@ -701,12 +947,132 @@ export default function App() {
                   ...rt,
                   managerEmail: existing?.managerEmail || rt.managerEmail || APP_CONFIG.masterAdminEmail,
                   managerPhone: existing?.managerPhone || rt.managerPhone || '',
+                  hrEmail:
+                    existing?.hrEmail && !existing.hrEmail.includes('•')
+                      ? existing.hrEmail
+                      : rt.hrEmail || rt.hrEmailMasked || existing?.hrEmail || '',
+                  hrEmailEnc: rt.hrEmailEnc || existing?.hrEmailEnc,
+                  hrEmailMasked: rt.hrEmailMasked || existing?.hrEmailMasked,
+                  hrEmailHash: rt.hrEmailHash || existing?.hrEmailHash,
                   reportConfig: existing?.reportConfig || rt.reportConfig,
+                  hrOnboarded: existing?.hrOnboarded || rt.hrOnboarded,
+                  contract: rt.contract || existing?.contract,
                   staffAccounts: mergedStaff,
                 })
               );
             }
             return Array.from(byId.values());
+          });
+        },
+        handleErr
+      ),
+      subscribePlatformConfig(
+        isAdminUser,
+        (remoteCfg) => {
+          if (!remoteCfg) return;
+          setPlatformConfig((prev) => ({
+            ...prev,
+            ...remoteCfg,
+            defaultSiteOptions:
+              Array.isArray(remoteCfg.defaultSiteOptions) && remoteCfg.defaultSiteOptions.length > 0
+                ? remoteCfg.defaultSiteOptions
+                : prev.defaultSiteOptions,
+            planOverrides: remoteCfg.planOverrides || prev.planOverrides || {},
+            legalProvider: normalizeLegalProvider(remoteCfg.legalProvider || prev.legalProvider),
+          }));
+        },
+        handleErr
+      ),
+      subscribePlatformAuditLogs(
+        isAdminUser,
+        (remoteLogs) => {
+          if (remoteLogs.length === 0) return;
+          setPlatformAuditLogs((prev) => {
+            const byId = new Map<string, PlatformAuditEvent>();
+            for (const ev of remoteLogs) byId.set(ev.id, ev);
+            for (const ev of prev) if (!byId.has(ev.id)) byId.set(ev.id, ev);
+            return Array.from(byId.values())
+              .sort((a, b) => (b.timestampIso || '').localeCompare(a.timestampIso || ''))
+              .slice(0, 200);
+          });
+        },
+        handleErr
+      ),
+      subscribePlatformSupport(
+        isAdminUser,
+        (remoteStaff) => {
+          if (remoteStaff.length === 0) return;
+          setPlatformStaff((prev) => {
+            const byId = new Map<string, PlatformSupportAccount>();
+            for (const s of prev) byId.set(s.id, s);
+            for (const s of remoteStaff) {
+              const existing = byId.get(s.id);
+              byId.set(s.id, {
+                ...(existing || {}),
+                ...s,
+                email:
+                  existing?.email && !existing.email.includes('•')
+                    ? existing.email
+                    : s.email || s.emailMasked || '',
+              });
+            }
+            return Array.from(byId.values());
+          });
+        },
+        handleErr
+      ),
+      subscribeTenantPayments(
+        isAdminUser,
+        (remotePayments) => {
+          if (remotePayments.length === 0) return;
+          setPayments((prev) => {
+            const byId = new Map<string, TenantPayment>();
+            for (const p of prev) byId.set(p.id, p);
+            for (const p of remotePayments) byId.set(p.id, p);
+            return Array.from(byId.values()).sort((a, b) =>
+              (b.paidAtIso || '').localeCompare(a.paidAtIso || '')
+            );
+          });
+        },
+        handleErr
+      ),
+      subscribeIsoControls(
+        isAdminUser,
+        (remoteControls) => {
+          if (remoteControls.length === 0) return;
+          setIsoControls((prev) => {
+            const byId = new Map<string, IsoControlRecord>();
+            for (const c of prev) byId.set(c.id, c);
+            for (const c of remoteControls) byId.set(c.id, c);
+            return mergeIsoControlsWithDefaults(Array.from(byId.values()));
+          });
+        },
+        handleErr
+      ),
+      subscribeReleaseTickets(
+        isAdminUser,
+        (remoteTickets) => {
+          if (remoteTickets.length === 0) return;
+          setReleaseTickets((prev) => {
+            const byId = new Map<string, ReleaseTicketRecord>();
+            for (const r of prev) byId.set(r.id, r);
+            for (const r of remoteTickets) byId.set(r.id, r);
+            return Array.from(byId.values()).sort((a, b) =>
+              (b.updatedAtIso || b.createdAtIso || '').localeCompare(a.updatedAtIso || a.createdAtIso || '')
+            );
+          });
+        },
+        handleErr
+      ),
+      subscribeArdItems(
+        isAdminUser,
+        (remoteArds) => {
+          if (remoteArds.length === 0) return;
+          setArdItems((prev) => {
+            const byId = new Map<string, ArdRecord>();
+            for (const a of prev) byId.set(a.id, a);
+            for (const a of remoteArds) byId.set(a.id, a);
+            return mergeArdItemsWithDefaults(Array.from(byId.values()));
           });
         },
         handleErr
@@ -722,10 +1088,42 @@ export default function App() {
   const buildCrossDevicePayload = useCallback(
     (
       targetTenants: ConsultoraTenant[],
-      directoryByTenant: Record<string, EmployeeRecord[]>
+      directoryByTenant: Record<string, EmployeeRecord[]>,
+      supportAccounts: PlatformSupportAccount[] = []
     ): { accessEntries: SyncAccessIndexInput[]; tenantEntries: SyncTenantDirectoryInput[] } => {
       const accessEntries: SyncAccessIndexInput[] = [];
       const tenantEntries: SyncTenantDirectoryInput[] = [];
+
+      // 0) Platform Support Team (Kaypi Backoffice operators)
+      for (const sup of supportAccounts) {
+        const supPlainEmail =
+          sup.email && !sup.email.includes('•') && !sup.email.includes('*') && sup.email.includes('@')
+            ? sup.email.trim().toLowerCase()
+            : '';
+        const supPlainPhone =
+          sup.phone && !sup.phone.includes('•') && !sup.phone.includes('*') ? sup.phone.trim() : '';
+        const supHashes = [sup.emailHash, sup.phoneHash].filter(
+          (h): h is string => Boolean(h && /^[a-f0-9]{32}$/.test(h))
+        );
+        const supIdentifiers = [supPlainEmail, supPlainPhone].filter(Boolean);
+        if (supIdentifiers.length === 0 && supHashes.length === 0 && !sup.emailEnc) continue;
+        accessEntries.push({
+          identifiers: supIdentifiers,
+          hashes: supHashes,
+          emailPlain: supPlainEmail || undefined,
+          emailEnc: sup.emailEnc,
+          emailMasked: sup.emailMasked || (supPlainEmail ? maskEmailLocal(supPlainEmail) : sup.email),
+          tenantId: 'kaypi_platform',
+          tenantSlug: 'kaypi',
+          tenantName: 'Kaypi Backoffice',
+          role: 'platform_support',
+          status: sup.status === 'activo' ? 'activo' : 'inactivo',
+          displayName: sup.fullName || 'Soporte Kaypi',
+          anonymizedId: `SUP-${sup.id.slice(-4).toUpperCase()}`,
+          defaultSite: 'Backoffice Kaypi',
+          onboarded: true,
+        });
+      }
 
       for (const t of targetTenants) {
         tenantEntries.push({
@@ -756,12 +1154,19 @@ export default function App() {
           });
         }
 
-        // 2) Legacy primary HR email
-        if (t.hrEmail && !t.hrEmail.includes('•')) {
+        // 2) Legacy primary HR email (supports plaintext OR encrypted-only records)
+        const hrHashes = [t.hrEmailHash].filter((h): h is string => Boolean(h && /^[a-f0-9]{32}$/.test(h)));
+        const hrPlain =
+          t.hrEmail && !t.hrEmail.includes('•') && !t.hrEmail.includes('*') && t.hrEmail.includes('@')
+            ? t.hrEmail.trim().toLowerCase()
+            : '';
+        if (hrPlain || hrHashes.length > 0 || t.hrEmailEnc) {
           accessEntries.push({
-            identifiers: [t.hrEmail],
-            emailPlain: t.hrEmail,
-            emailMasked: maskEmailLocal(t.hrEmail),
+            identifiers: hrPlain ? [hrPlain] : [],
+            hashes: hrHashes,
+            emailPlain: hrPlain || undefined,
+            emailEnc: t.hrEmailEnc,
+            emailMasked: t.hrEmailMasked || (hrPlain ? maskEmailLocal(hrPlain) : t.hrEmail || 'rrhh'),
             tenantId: t.id,
             tenantSlug: t.slug,
             tenantName: t.name,
@@ -774,13 +1179,25 @@ export default function App() {
           });
         }
 
-        // 3) Provisioned RR.HH. & Líder/PM accounts
+        // 3) Provisioned RR.HH. & Líder/PM accounts (supports plaintext OR encrypted-only records)
         for (const staff of t.staffAccounts || []) {
-          if (!staff.email || staff.email.includes('•')) continue;
+          const staffPlainEmail =
+            staff.email && !staff.email.includes('•') && !staff.email.includes('*') && staff.email.includes('@')
+              ? staff.email.trim().toLowerCase()
+              : '';
+          const staffPlainPhone =
+            staff.phone && !staff.phone.includes('•') && !staff.phone.includes('*') ? staff.phone.trim() : '';
+          const staffHashes = [staff.emailHash, staff.phoneHash].filter(
+            (h): h is string => Boolean(h && /^[a-f0-9]{32}$/.test(h))
+          );
+          const staffIdentifiers = [staffPlainEmail, staffPlainPhone].filter(Boolean);
+          if (staffIdentifiers.length === 0 && staffHashes.length === 0 && !staff.emailEnc) continue;
           accessEntries.push({
-            identifiers: [staff.email, ...(staff.phone ? [staff.phone] : [])],
-            emailPlain: staff.email,
-            emailMasked: maskEmailLocal(staff.email),
+            identifiers: staffIdentifiers,
+            hashes: staffHashes,
+            emailPlain: staffPlainEmail || undefined,
+            emailEnc: staff.emailEnc,
+            emailMasked: staff.emailMasked || (staffPlainEmail ? maskEmailLocal(staffPlainEmail) : staff.email),
             tenantId: t.id,
             tenantSlug: t.slug,
             tenantName: t.name,
@@ -860,6 +1277,7 @@ export default function App() {
         t.id,
         t.slug,
         t.status,
+        (t.domains || []).join(','),
         t.hrEmail,
         (t.staffAccounts || []).map((s) => `${s.id}:${s.email}:${s.status}`),
       ]),
@@ -867,18 +1285,32 @@ export default function App() {
         tid,
         list.map((e) => `${e.id}:${e.status}:${e.onboarded}:${e.emailHash || e.email}`),
       ]),
+      s: platformStaff.map((st) => `${st.id}:${st.status}:${st.emailHash || st.email}`),
     });
 
     if (sig === lastCrossDeviceSyncSigRef.current) return;
     lastCrossDeviceSyncSigRef.current = sig;
 
-    const { accessEntries, tenantEntries } = buildCrossDevicePayload(tenants, directoryByTenant);
+    const { accessEntries, tenantEntries } = buildCrossDevicePayload(
+      tenants,
+      directoryByTenant,
+      platformStaff
+    );
     void syncCrossDeviceDirectory({
       accessEntries,
       tenants: tenantEntries,
       writeToFirestore: Boolean(user && isAdminUser),
     });
-  }, [isAdminUser, user, tenants, workspacesByTenant, fsDirectory, buildCrossDevicePayload]);
+
+    // Also ensure any tenant with local staffAccounts is persisted encrypted in Firestore /tenants
+    if (user && isAdminUser) {
+      for (const t of tenants) {
+        if ((t.staffAccounts && t.staffAccounts.length > 0) || t.id === 'idm_technology') {
+          void saveTenantToFirestore(t).catch(() => {});
+        }
+      }
+    }
+  }, [isAdminUser, user, tenants, workspacesByTenant, fsDirectory, platformStaff, buildCrossDevicePayload]);
 
   const hydrateRemoteTenant = useCallback((remote: TenantDirectoryEntry): ConsultoraTenant => {
     const existing = tenants.find((t) => t.id === remote.tenantId || t.slug === remote.slug);
@@ -1052,9 +1484,25 @@ export default function App() {
     [adjustments, leaves]
   );
 
+  const onboardingStorageKey = (tenantId: string, anonymizedId: string) =>
+    `pulsecheck_onboarded_${APP_CONFIG.appEnv}_${tenantId}_${anonymizedId}`;
+
+  const isOnboardingCompletedLocally = (tenantId: string, anonymizedId: string): boolean => {
+    try {
+      return window.localStorage.getItem(onboardingStorageKey(tenantId, anonymizedId)) === '1';
+    } catch {
+      return false;
+    }
+  };
+
   const activeEmployeeForOnboarding = useMemo(() => {
-    if (!otpSession?.needsOnboarding || !otpSession.employeeId) return null;
-    return effectiveDirectory.find((e) => e.id === otpSession.employeeId) || null;
+    if (!otpSession?.needsOnboarding || !otpSession.anonymizedId) return null;
+    if (isOnboardingCompletedLocally(otpSession.tenantId, otpSession.anonymizedId)) return null;
+    return (
+      effectiveDirectory.find((e) => e.id === otpSession.employeeId) ||
+      effectiveDirectory.find((e) => e.anonymizedId === otpSession.anonymizedId) ||
+      null
+    );
   }, [otpSession, effectiveDirectory]);
 
   const currentUserKey = useMemo(() => {
@@ -1145,6 +1593,9 @@ export default function App() {
     if (session.isPlatformOwner) {
       setRole('backoffice');
       pushToast('success', 'Bienvenido al Backoffice SaaS maestro (2FA verificado).');
+    } else if (session.isPlatformSupport) {
+      setRole('backoffice');
+      pushToast('success', `Bienvenido, ${session.displayName} (Equipo de Soporte Kaypi).`);
     } else if (session.isMasterAdmin) {
       setRole('admin');
       pushToast('success', `Bienvenido, Admin Maestro (${activeTenant.name}).`);
@@ -1164,31 +1615,21 @@ export default function App() {
     }
   };
 
-  const handleCompleteOnboarding = (prefs: {
-    defaultSite: string;
-    preferredVerification: PreferredVerification;
-  }) => {
-    if (!otpSession?.employeeId) return;
+  const handleCompleteOnboarding = (prefs: OnboardingCompletionPayload) => {
+    if (!otpSession) return;
+    const targetEmpId = otpSession.employeeId || activeEmployeeForOnboarding?.id;
     setSelectedSiteLabel(prefs.defaultSite);
-    updateActiveWorkspace((prev) => ({
-      ...prev,
-      directory: prev.directory.map((emp) =>
-        emp.id === otpSession.employeeId
-          ? {
-              ...emp,
-              defaultSite: prefs.defaultSite,
-              preferredVerification: prefs.preferredVerification,
-              onboarded: true,
-              status: 'activo',
-            }
-          : emp
-      ),
-      members: prev.members.map((m) =>
-        m.anonymizedId === otpSession.anonymizedId
-          ? { ...m, currentSiteLabel: prefs.defaultSite }
-          : m
-      ),
-      auditLogs: [
+    try {
+      window.localStorage.setItem(
+        onboardingStorageKey(otpSession.tenantId, otpSession.anonymizedId),
+        '1'
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    updateActiveWorkspace((prev) => {
+      const logs: AuditLogEvent[] = [
         {
           id: makeSafeId('log'),
           ownerUid: otpSession.anonymizedId,
@@ -1201,10 +1642,109 @@ export default function App() {
           detail: `Primer ingreso completado. Sede habitual: ${prefs.defaultSite}.`,
         },
         ...prev.auditLogs,
-      ],
-    }));
-    setOtpSession((prev) => (prev ? { ...prev, needsOnboarding: false } : null));
-    pushToast('success', 'Onboarding completado. Ya puedes registrar tu asistencia.');
+      ];
+      if (prefs.dataIssueNote) {
+        logs.unshift({
+          id: makeSafeId('log'),
+          ownerUid: otpSession.anonymizedId,
+          timestampIso: new Date().toISOString(),
+          anonymizedUserId: otpSession.anonymizedId,
+          actorRole: 'COLABORADOR',
+          action: 'AVISO_DATOS_ONBOARDING',
+          validationMethod: 'OTP_WEB',
+          integrityStatus: 'OBSERVADO',
+          detail: `Solicitud de corrección de datos en bienvenida: ${prefs.dataIssueNote}`,
+        });
+      }
+      return {
+        ...prev,
+        directory: prev.directory.map((emp) =>
+          (targetEmpId && emp.id === targetEmpId) || emp.anonymizedId === otpSession.anonymizedId
+            ? {
+                ...emp,
+                defaultSite: prefs.defaultSite,
+                preferredVerification: prefs.preferredVerification,
+                onboarded: true,
+                status: 'activo',
+              }
+            : emp
+        ),
+        members: prev.members.map((m) =>
+          m.anonymizedId === otpSession.anonymizedId
+            ? { ...m, currentSiteLabel: prefs.defaultSite }
+            : m
+        ),
+        auditLogs: logs,
+      };
+    });
+    setOtpSession((prev) =>
+      prev
+        ? {
+            ...prev,
+            needsOnboarding: false,
+            memberships: prev.memberships?.map((m) =>
+              m.tenantId === prev.tenantId
+                ? { ...m, onboarded: true, defaultSite: prefs.defaultSite }
+                : m
+            ),
+          }
+        : null
+    );
+    pushToast(
+      'success',
+      prefs.dataIssueNote
+        ? '¡Listo! Guardamos tu configuración y enviamos tu aviso a RR.HH.'
+        : '¡Listo! Tu espacio ya está configurado.'
+    );
+  };
+
+  const handleSwitchConsultoraMembership = (membership: AccessMembership) => {
+    if (!otpSession || membership.tenantId === activeTenant.id) return;
+    const allMemberships = otpSession.memberships || [membership];
+    const hydrated = hydrateRemoteAccessUser({ ...membership, memberships: allMemberships });
+    const isMaster = membership.role === 'master';
+    const isHr = membership.role === 'rrhh';
+    const isLeader = membership.role === 'lider_pm';
+    const alreadyDoneLocally = isOnboardingCompletedLocally(
+      hydrated.id || membership.tenantId,
+      membership.anonymizedId
+    );
+    const nextSession: OtpSession = {
+      kind: isMaster
+        ? 'master_otp'
+        : isHr
+          ? 'hr_otp'
+          : isLeader
+            ? 'leader_otp'
+            : 'employee_otp',
+      tenantId: hydrated.id || membership.tenantId,
+      email: membership.emailMasked || otpSession.email,
+      emailEnc: membership.emailEnc,
+      displayName: membership.displayName,
+      employeeId:
+        membership.role === 'employee'
+          ? membership.employeeId || `emp_${membership.anonymizedId}`
+          : undefined,
+      anonymizedId: membership.anonymizedId,
+      isPlatformOwner: false,
+      isMasterAdmin: isMaster,
+      isAdmin: isMaster || isHr,
+      isLeader: isMaster || isHr || isLeader,
+      needsOnboarding:
+        membership.role === 'employee' ? !membership.onboarded && !alreadyDoneLocally : false,
+      memberships: allMemberships,
+    };
+    setActiveTenantId(hydrated.id || membership.tenantId);
+    setOtpSession(nextSession);
+    if (nextSession.isAdmin) {
+      setRole('admin');
+    } else if (nextSession.isLeader) {
+      setRole('lider');
+    } else {
+      setRole('colaborador');
+      if (membership.defaultSite) setSelectedSiteLabel(membership.defaultSite);
+    }
+    pushToast('success', `Cambiaste a ${hydrated.name}.`);
   };
 
   const handleSignOut = async () => {
@@ -1972,6 +2512,7 @@ export default function App() {
 
   const handleCreateTenant = useCallback(
     async (input: NewConsultoraInput) => {
+      const cleanHrEmail = input.hrEmail.trim().toLowerCase();
       const encResult = await encryptPiiBatch([
         {
           dni: input.ruc,
@@ -1979,13 +2520,19 @@ export default function App() {
           phone: input.managerPhone,
           birthDate: '',
         },
+        ...(cleanHrEmail
+          ? [{ dni: '', email: cleanHrEmail, phone: '', birthDate: '' }]
+          : []),
       ]);
       const enc = encResult?.[0];
+      const hrEnc = cleanHrEmail ? encResult?.[1] : undefined;
       const nowIso = new Date().toISOString();
       const isFreemium = input.plan === 'freemium';
       const trialEndIso = new Date(Date.now() + 86400000 * 30).toISOString();
       const nextBillingIso = new Date(Date.now() + 86400000 * 30).toISOString();
       const tenantId = slugifyKey(input.slug || input.name).slice(0, 40) || `tenant_${Date.now()}`;
+      const newHrStaffId = makeSafeId('staff');
+      const maskedHr = cleanHrEmail ? hrEnc?.emailMasked || maskEmailLocal(cleanHrEmail) : '';
       const newTenant: ConsultoraTenant = {
         id: tenantId,
         slug: input.slug,
@@ -2012,20 +2559,27 @@ export default function App() {
         managerPhoneEnc: enc?.phoneEnc,
         managerEmailMasked: enc?.emailMasked || maskEmailLocal(input.managerEmail),
         managerPhoneMasked: enc?.phoneMasked || (input.managerPhone ? maskPhoneLocal(input.managerPhone) : ''),
-        hrEmail: input.hrEmail,
-        staffAccounts: input.hrEmail
+        hrEmail: maskedHr,
+        hrEmailEnc: hrEnc?.emailEnc,
+        hrEmailMasked: maskedHr || undefined,
+        hrEmailHash: hrEnc?.emailHash,
+        staffAccounts: cleanHrEmail
           ? [
               {
-                id: makeSafeId('staff'),
+                id: newHrStaffId,
                 role: 'rrhh',
                 fullName: 'Recursos Humanos',
-                email: input.hrEmail,
+                email: maskedHr,
+                emailEnc: hrEnc?.emailEnc,
+                emailMasked: maskedHr,
+                emailHash: hrEnc?.emailHash,
                 status: 'activo',
-                createdBy: otpSession?.email || user?.email || 'platform_owner',
+                createdBy: maskEmailLocal(otpSession?.email || user?.email || 'platform_owner'),
                 createdAtIso: nowIso,
               },
             ]
           : [],
+        contract: createInitialTenantContract(input.slug, platformConfig.legalProvider),
         createdAtIso: nowIso,
       };
 
@@ -2042,100 +2596,189 @@ export default function App() {
       }
 
       const { accessEntries, tenantEntries } = buildCrossDevicePayload([newTenant], {});
+      const extraHrEntries: SyncAccessIndexInput[] = cleanHrEmail
+        ? [
+            {
+              identifiers: [cleanHrEmail],
+              hashes: hrEnc?.emailHash ? [hrEnc.emailHash] : [],
+              emailPlain: cleanHrEmail,
+              emailEnc: hrEnc?.emailEnc,
+              emailMasked: maskedHr,
+              tenantId: newTenant.id,
+              tenantSlug: newTenant.slug,
+              tenantName: newTenant.name,
+              role: 'rrhh',
+              status: 'activo',
+              displayName: 'Recursos Humanos',
+              anonymizedId: `RRHH-${newHrStaffId.slice(-4).toUpperCase()}`,
+              defaultSite: newTenant.headquarters,
+              onboarded: true,
+            },
+          ]
+        : [];
       void syncCrossDeviceDirectory({
-        accessEntries,
+        accessEntries: [...accessEntries, ...extraHrEntries],
         tenants: tenantEntries,
         writeToFirestore: Boolean(usingFirestore && isAdminUser),
       });
 
       pushToast(
         'success',
-        `Consultora "${newTenant.name}" activa en ${tenantSubdomainUrl(newTenant.slug)} (${SAAS_PLAN_DEFAULTS[newTenant.plan].label}).`
+        `Consultora "${newTenant.name}" activa en ${tenantSubdomainUrl(newTenant.slug)} (${SAAS_PLAN_DEFAULTS[newTenant.plan].label}). Contrato ${newTenant.contract?.contractCode} generado.`
       );
     },
-    [usingFirestore, isAdminUser, otpSession, user, buildCrossDevicePayload, pushToast]
+    [usingFirestore, isAdminUser, otpSession, user, platformConfig.legalProvider, buildCrossDevicePayload, pushToast]
   );
 
   const handleAddTenantStaff = useCallback(
-    (input: { role: TenantStaffRole; fullName: string; email: string; phone?: string }) => {
+    async (input: {
+      role: TenantStaffRole;
+      fullName: string;
+      email: string;
+      phone?: string;
+      tenantId?: string;
+    }) => {
       if (!isMasterAdminUser) return;
+      const targetTenant =
+        (input.tenantId ? tenants.find((t) => t.id === input.tenantId) : null) || activeTenant;
+      if (!targetTenant) return;
+
       const nowIso = new Date().toISOString();
+      const cleanEmail = input.email.trim().toLowerCase();
+      const cleanPhone = input.phone?.trim() || '';
+      const encRes = await encryptPiiBatch([
+        { dni: '', email: cleanEmail, phone: cleanPhone, birthDate: '' },
+      ]);
+      const enc = encRes?.[0];
+
       const newStaff: TenantStaffAccount = {
         id: makeSafeId('staff'),
         role: input.role,
         fullName: input.fullName,
-        email: input.email.toLowerCase(),
-        phone: input.phone,
+        email: enc?.emailMasked || maskEmailLocal(cleanEmail),
+        emailEnc: enc?.emailEnc,
+        emailMasked: enc?.emailMasked || maskEmailLocal(cleanEmail),
+        emailHash: enc?.emailHash,
+        phone: cleanPhone ? enc?.phoneMasked || maskPhoneLocal(cleanPhone) : undefined,
+        phoneEnc: cleanPhone ? enc?.phoneEnc : undefined,
+        phoneMasked: cleanPhone ? enc?.phoneMasked || maskPhoneLocal(cleanPhone) : undefined,
+        phoneHash: cleanPhone ? enc?.phoneHash : undefined,
         status: 'activo',
-        createdBy: otpSession?.email || user?.email || activeTenant.managerEmail,
+        createdBy: maskEmailLocal(otpSession?.email || user?.email || targetTenant.managerEmail),
         createdAtIso: nowIso,
       };
       const updatedTenant: ConsultoraTenant = {
-        ...activeTenant,
-        hrEmail: activeTenant.hrEmail || (input.role === 'rrhh' ? newStaff.email : activeTenant.hrEmail),
-        staffAccounts: [newStaff, ...(activeTenant.staffAccounts || [])],
+        ...targetTenant,
+        hrEmail: targetTenant.hrEmail || (input.role === 'rrhh' ? newStaff.email : targetTenant.hrEmail),
+        hrEmailEnc: targetTenant.hrEmailEnc || (input.role === 'rrhh' ? newStaff.emailEnc : undefined),
+        hrEmailMasked: targetTenant.hrEmailMasked || (input.role === 'rrhh' ? newStaff.emailMasked : undefined),
+        hrEmailHash: targetTenant.hrEmailHash || (input.role === 'rrhh' ? newStaff.emailHash : undefined),
+        staffAccounts: [newStaff, ...(targetTenant.staffAccounts || [])],
       };
       setTenants((prev) =>
-        prev.map((t) => (t.id === activeTenant.id ? updatedTenant : t))
+        prev.map((t) => (t.id === targetTenant.id ? updatedTenant : t))
       );
+
+      let savedFirestore = false;
       if (usingFirestore && isAdminUser) {
-        void saveTenantToFirestore(updatedTenant).catch(() => {});
+        try {
+          await saveTenantToFirestore(updatedTenant);
+          savedFirestore = true;
+        } catch (err) {
+          console.warn('No se pudo guardar tenant con nuevo staff en Firestore:', err);
+        }
       }
+
       const { accessEntries, tenantEntries } = buildCrossDevicePayload([updatedTenant], {});
-      void syncCrossDeviceDirectory({
-        accessEntries,
+      // Guarantee immediate server & Firestore blind-index entry using plaintext identifier (never stored plaintext)
+      const directEntry: SyncAccessIndexInput = {
+        identifiers: [cleanEmail, ...(cleanPhone ? [cleanPhone] : [])],
+        hashes: [newStaff.emailHash, newStaff.phoneHash].filter(
+          (h): h is string => Boolean(h && /^[a-f0-9]{32}$/.test(h))
+        ),
+        emailPlain: cleanEmail,
+        emailEnc: newStaff.emailEnc,
+        emailMasked: newStaff.emailMasked || maskEmailLocal(cleanEmail),
+        tenantId: updatedTenant.id,
+        tenantSlug: updatedTenant.slug,
+        tenantName: updatedTenant.name,
+        role: input.role === 'rrhh' ? 'rrhh' : 'lider_pm',
+        status: updatedTenant.status === 'suspendido' ? 'inactivo' : 'activo',
+        displayName: input.fullName,
+        anonymizedId:
+          input.role === 'rrhh'
+            ? `RRHH-${newStaff.id.slice(-4).toUpperCase()}`
+            : `LID-${newStaff.id.slice(-4).toUpperCase()}`,
+        defaultSite: updatedTenant.headquarters,
+        onboarded: true,
+      };
+      const syncResult = await syncCrossDeviceDirectory({
+        accessEntries: [...accessEntries, directEntry],
         tenants: tenantEntries,
         writeToFirestore: Boolean(usingFirestore && isAdminUser),
       });
-      updateActiveWorkspace((prev) => ({
-        ...prev,
-        auditLogs: [
-          {
-            id: makeSafeId('log'),
-            ownerUid: otpSession?.anonymizedId || user?.uid || 'master_admin',
-            timestampIso: nowIso,
-            anonymizedUserId: otpSession?.anonymizedId || 'ADMIN-MAESTRO',
-            actorRole: 'ADMIN_RRHH',
-            action: 'STAFF_CREADO',
-            validationMethod: 'RBAC_ADMIN_MAESTRO',
-            integrityStatus: 'INTEGRO',
-            detail: `Alta de ${input.role === 'rrhh' ? 'RR.HH.' : 'Líder / PM'}: ${input.fullName} (${maskEmailLocal(input.email)}).`,
+
+      setWorkspacesByTenant((prev) => {
+        const ws = prev[targetTenant.id] || buildWorkspaceForTenant(targetTenant);
+        return {
+          ...prev,
+          [targetTenant.id]: {
+            ...ws,
+            auditLogs: [
+              {
+                id: makeSafeId('log'),
+                ownerUid: otpSession?.anonymizedId || user?.uid || 'master_admin',
+                timestampIso: nowIso,
+                anonymizedUserId: otpSession?.anonymizedId || 'ADMIN-MAESTRO',
+                actorRole: 'ADMIN_RRHH',
+                action: 'STAFF_CREADO',
+                validationMethod: isPlatformOwnerUser ? 'RBAC_BACKOFFICE' : 'RBAC_ADMIN_MAESTRO',
+                integrityStatus: 'INTEGRO',
+                detail: `Alta cifrada de ${input.role === 'rrhh' ? 'RR.HH.' : 'Líder / PM'} en ${targetTenant.name}: ${input.fullName} (${maskEmailLocal(cleanEmail)}).`,
+              },
+              ...ws.auditLogs,
+            ],
           },
-          ...prev.auditLogs,
-        ],
-      }));
+        };
+      });
       pushToast(
         'success',
-        `${input.role === 'rrhh' ? 'Cuenta RR.HH.' : 'Cuenta Líder / PM'} habilitada para ${input.fullName} (sincronizada multidispositivo).`
+        savedFirestore && syncResult.firestoreWritten > 0
+          ? `${input.role === 'rrhh' ? 'Cuenta RR.HH.' : 'Cuenta Líder / PM'} habilitada en ${targetTenant.name} y sincronizada en Firestore.`
+          : `${input.role === 'rrhh' ? 'Cuenta RR.HH.' : 'Cuenta Líder / PM'} habilitada en ${targetTenant.name} para ${input.fullName}.`
       );
     },
     [
       isMasterAdminUser,
+      isPlatformOwnerUser,
+      tenants,
       usingFirestore,
       isAdminUser,
       otpSession,
       user,
       activeTenant,
       buildCrossDevicePayload,
-      updateActiveWorkspace,
       pushToast,
     ]
   );
 
   const handleToggleTenantStaffStatus = useCallback(
-    (staffId: string) => {
+    (staffId: string, tenantId?: string) => {
       if (!isMasterAdminUser) return;
-      const target = (activeTenant.staffAccounts || []).find((s) => s.id === staffId);
+      const targetTenant =
+        (tenantId ? tenants.find((t) => t.id === tenantId) : null) || activeTenant;
+      if (!targetTenant) return;
+      const target = (targetTenant.staffAccounts || []).find((s) => s.id === staffId);
       if (!target) return;
       const nextStatus: 'activo' | 'inactivo' = target.status === 'activo' ? 'inactivo' : 'activo';
       const updatedTenant: ConsultoraTenant = {
-        ...activeTenant,
-        staffAccounts: (activeTenant.staffAccounts || []).map((s) =>
+        ...targetTenant,
+        staffAccounts: (targetTenant.staffAccounts || []).map((s) =>
           s.id === staffId ? { ...s, status: nextStatus } : s
         ),
       };
       setTenants((prev) =>
-        prev.map((t) => (t.id === activeTenant.id ? updatedTenant : t))
+        prev.map((t) => (t.id === targetTenant.id ? updatedTenant : t))
       );
       if (usingFirestore && isAdminUser) {
         void saveTenantToFirestore(updatedTenant).catch(() => {});
@@ -2146,23 +2789,29 @@ export default function App() {
         tenants: tenantEntries,
         writeToFirestore: Boolean(usingFirestore && isAdminUser),
       });
-      updateActiveWorkspace((prev) => ({
-        ...prev,
-        auditLogs: [
-          {
-            id: makeSafeId('log'),
-            ownerUid: otpSession?.anonymizedId || user?.uid || 'master_admin',
-            timestampIso: new Date().toISOString(),
-            anonymizedUserId: otpSession?.anonymizedId || 'ADMIN-MAESTRO',
-            actorRole: 'ADMIN_RRHH',
-            action: 'STAFF_ESTADO_ACTUALIZADO',
-            validationMethod: 'RBAC_ADMIN_MAESTRO',
-            integrityStatus: 'AJUSTE_AUDITADO',
-            detail: `Cuenta de gestión ${target.fullName} marcada como ${nextStatus}.`,
+      setWorkspacesByTenant((prev) => {
+        const ws = prev[targetTenant.id] || buildWorkspaceForTenant(targetTenant);
+        return {
+          ...prev,
+          [targetTenant.id]: {
+            ...ws,
+            auditLogs: [
+              {
+                id: makeSafeId('log'),
+                ownerUid: otpSession?.anonymizedId || user?.uid || 'master_admin',
+                timestampIso: new Date().toISOString(),
+                anonymizedUserId: otpSession?.anonymizedId || 'ADMIN-MAESTRO',
+                actorRole: 'ADMIN_RRHH',
+                action: 'STAFF_ESTADO_ACTUALIZADO',
+                validationMethod: isPlatformOwnerUser ? 'RBAC_BACKOFFICE' : 'RBAC_ADMIN_MAESTRO',
+                integrityStatus: 'AJUSTE_AUDITADO',
+                detail: `Cuenta de gestión ${target.fullName} (${targetTenant.name}) marcada como ${nextStatus}.`,
+              },
+              ...ws.auditLogs,
+            ],
           },
-          ...prev.auditLogs,
-        ],
-      }));
+        };
+      });
       pushToast(
         nextStatus === 'activo' ? 'success' : 'warning',
         `${target.fullName}: cuenta ${nextStatus === 'activo' ? 'reactivada' : 'suspendida'}.`
@@ -2170,13 +2819,14 @@ export default function App() {
     },
     [
       isMasterAdminUser,
+      isPlatformOwnerUser,
+      tenants,
       usingFirestore,
       isAdminUser,
       activeTenant,
       otpSession,
       user,
       buildCrossDevicePayload,
-      updateActiveWorkspace,
       pushToast,
     ]
   );
@@ -2201,16 +2851,300 @@ export default function App() {
     [pushToast]
   );
 
+  const recordPlatformAudit = useCallback(
+    async (input: {
+      category: PlatformAuditCategory;
+      targetId: string;
+      targetLabel: string;
+      action: string;
+      reason: string;
+      changes: PlatformAuditChange[];
+    }) => {
+      const event: PlatformAuditEvent = {
+        id: makeSafeId('plog'),
+        ownerUid: user?.uid || 'local_owner',
+        timestampIso: new Date().toISOString(),
+        actorEmail: otpSession?.email || user?.email || APP_CONFIG.platformOwnerEmail,
+        category: input.category,
+        targetId: input.targetId,
+        targetLabel: input.targetLabel,
+        action: input.action,
+        reason: input.reason,
+        changes: input.changes,
+      };
+      setPlatformAuditLogs((prev) => [event, ...prev].slice(0, 200));
+      if (usingFirestore && isAdminUser) {
+        try {
+          await appendPlatformAuditLog(event);
+        } catch {
+          // Non-blocking fallback
+        }
+      }
+    },
+    [user, otpSession, usingFirestore, isAdminUser]
+  );
+
+  const handleUpdateTenant = useCallback(
+    async (updated: ConsultoraTenant, reason: string, changes: PlatformAuditChange[]) => {
+      let nextTenant = updated;
+      const managerEmailClean = (updated.managerEmail || '').trim().toLowerCase();
+      const hrEmailClean = (updated.hrEmail || '').trim().toLowerCase();
+      const managerPhoneClean = (updated.managerPhone || '').trim();
+      const shouldEncryptManager = managerEmailClean.includes('@') && !managerEmailClean.includes('•');
+      const shouldEncryptHr = hrEmailClean.includes('@') && !hrEmailClean.includes('•');
+
+      if (shouldEncryptManager || shouldEncryptHr) {
+        try {
+          const batchPayload: Array<{ dni: string; email: string; phone: string; birthDate: string }> = [];
+          if (shouldEncryptManager) {
+            batchPayload.push({
+              dni: '',
+              email: managerEmailClean,
+              phone: managerPhoneClean && !managerPhoneClean.includes('•') ? managerPhoneClean : '',
+              birthDate: '',
+            });
+          }
+          if (shouldEncryptHr) {
+            batchPayload.push({ dni: '', email: hrEmailClean, phone: '', birthDate: '' });
+          }
+          const encResults = await encryptPiiBatch(batchPayload);
+          let cursor = 0;
+          if (shouldEncryptManager && encResults && encResults[cursor]) {
+            const mEnc = encResults[cursor++];
+            nextTenant = {
+              ...nextTenant,
+              managerEmailEnc: mEnc.emailEnc || nextTenant.managerEmailEnc,
+              managerEmailMasked: mEnc.emailMasked || maskEmailLocal(managerEmailClean),
+              ...(mEnc.phoneEnc ? { managerPhoneEnc: mEnc.phoneEnc } : {}),
+              ...(managerPhoneClean && !managerPhoneClean.includes('•')
+                ? { managerPhoneMasked: mEnc.phoneMasked || maskPhoneLocal(managerPhoneClean) }
+                : {}),
+            };
+          }
+          if (shouldEncryptHr && encResults && encResults[cursor]) {
+            const hEnc = encResults[cursor++];
+            nextTenant = {
+              ...nextTenant,
+              hrEmailEnc: hEnc.emailEnc || nextTenant.hrEmailEnc,
+              hrEmailMasked: hEnc.emailMasked || maskEmailLocal(hrEmailClean),
+              hrEmailHash: hEnc.emailHash || nextTenant.hrEmailHash,
+            };
+          }
+        } catch {
+          // Proceed with local masks when encryption service is unavailable
+        }
+      }
+
+      const nextList = tenants.map((t) => (t.id === nextTenant.id ? nextTenant : t));
+      setTenants(nextList);
+
+      if (usingFirestore && isAdminUser) {
+        try {
+          await saveTenantToFirestore(nextTenant);
+        } catch {
+          // Non-blocking fallback
+        }
+      }
+
+      const directoryByTenant: Record<string, EmployeeRecord[]> = {};
+      for (const t of nextList) {
+        directoryByTenant[t.id] = workspacesByTenant[t.id]?.directory || [];
+      }
+      const { accessEntries, tenantEntries } = buildCrossDevicePayload(nextList, directoryByTenant);
+      void syncCrossDeviceDirectory({
+        accessEntries,
+        tenants: tenantEntries,
+        writeToFirestore: Boolean(user && isAdminUser),
+      });
+
+      await recordPlatformAudit({
+        category: 'consultora',
+        targetId: nextTenant.id,
+        targetLabel: nextTenant.name,
+        action: 'EDICION_CONSULTORA',
+        reason,
+        changes,
+      });
+
+      pushToast('success', `Ficha de ${nextTenant.name} actualizada y auditada.`);
+    },
+    [
+      tenants,
+      workspacesByTenant,
+      usingFirestore,
+      isAdminUser,
+      user,
+      buildCrossDevicePayload,
+      recordPlatformAudit,
+      pushToast,
+    ]
+  );
+
+  const handleSavePlanOverride = useCallback(
+    async (
+      planId: SaasPlan,
+      override: PlanOverride,
+      reason: string,
+      changes: PlatformAuditChange[]
+    ) => {
+      const nextConfig: PlatformConfigDoc = {
+        ...platformConfig,
+        planOverrides: {
+          ...(platformConfig.planOverrides || {}),
+          [planId]: {
+            ...(platformConfig.planOverrides?.[planId] || {}),
+            ...override,
+          },
+        },
+        updatedBy: otpSession?.email || user?.email || APP_CONFIG.platformOwnerEmail,
+        updatedAtIso: new Date().toISOString(),
+      };
+      setPlatformConfig(nextConfig);
+
+      if (usingFirestore && isAdminUser) {
+        try {
+          await savePlatformConfigToFirestore(nextConfig);
+        } catch {
+          // Non-blocking fallback
+        }
+      }
+
+      await recordPlatformAudit({
+        category: 'plan',
+        targetId: planId,
+        targetLabel: `Plan ${(effectivePlans[planId] || SAAS_PLANS[planId]).label}`,
+        action: 'MODIFICACION_PLAN_COMERCIAL',
+        reason,
+        changes,
+      });
+
+      pushToast(
+        'success',
+        `Plan ${(effectivePlans[planId] || SAAS_PLANS[planId]).label} actualizado para nuevas consultoras y renovaciones.`
+      );
+    },
+    [
+      platformConfig,
+      effectivePlans,
+      otpSession,
+      user,
+      usingFirestore,
+      isAdminUser,
+      recordPlatformAudit,
+      pushToast,
+    ]
+  );
+
+  const handleSavePlatformConfig = useCallback(
+    async (nextConfig: PlatformConfigDoc, reason: string, changes: PlatformAuditChange[]) => {
+      const stamped: PlatformConfigDoc = {
+        ...nextConfig,
+        updatedBy: otpSession?.email || user?.email || APP_CONFIG.platformOwnerEmail,
+        updatedAtIso: new Date().toISOString(),
+      };
+      setPlatformConfig(stamped);
+      setSimulatorConfig((prev) => ({
+        ...prev,
+        exchangeRate: stamped.exchangeRate,
+        taxReservePercent: stamped.igvRatePercent,
+      }));
+
+      if (usingFirestore && isAdminUser) {
+        try {
+          await savePlatformConfigToFirestore(stamped);
+        } catch {
+          // Non-blocking fallback
+        }
+      }
+
+      await recordPlatformAudit({
+        category: 'configuracion',
+        targetId: 'global',
+        targetLabel: 'Parámetros globales Kaypi',
+        action: 'ACTUALIZACION_CONFIG_MAESTRA',
+        reason,
+        changes,
+      });
+
+      pushToast('success', 'Configuración maestra guardada y registrada en auditoría.');
+    },
+    [otpSession, user, usingFirestore, isAdminUser, recordPlatformAudit, pushToast]
+  );
+
+  const handleResyncDirectory = useCallback(async () => {
+    const directoryByTenant: Record<string, EmployeeRecord[]> = {};
+    for (const t of tenants) {
+      const wsDir = workspacesByTenant[t.id]?.directory || [];
+      if (t.id === 'idm_technology' && fsDirectory.length > 0) {
+        const merged = new Map<string, EmployeeRecord>();
+        for (const e of wsDir) merged.set(e.id, e);
+        for (const e of fsDirectory) merged.set(e.id, e);
+        directoryByTenant[t.id] = Array.from(merged.values());
+      } else {
+        directoryByTenant[t.id] = wsDir;
+      }
+    }
+    const { accessEntries, tenantEntries } = buildCrossDevicePayload(
+      tenants,
+      directoryByTenant,
+      platformStaff
+    );
+    await syncCrossDeviceDirectory({
+      accessEntries,
+      tenants: tenantEntries,
+      writeToFirestore: Boolean(user && isAdminUser),
+    });
+    if (user && isAdminUser) {
+      for (const t of tenants) {
+        await saveTenantToFirestore(t).catch(() => {});
+      }
+      for (const s of platformStaff) {
+        await savePlatformSupportToFirestore(s).catch(() => {});
+      }
+    }
+    await recordPlatformAudit({
+      category: 'acceso',
+      targetId: 'directory_sync',
+      targetLabel: 'Directorio multidispositivo',
+      action: 'RESINC_DIRECTORIO',
+      reason: 'Re-sincronización manual desde Backoffice Maestro',
+      changes: [
+        {
+          field: 'Consultoras sincronizadas',
+          before: '—',
+          after: `${tenantEntries.length} consultoras · ${accessEntries.length} accesos`,
+        },
+      ],
+    });
+    pushToast('success', `Directorio multidispositivo sincronizado (${tenantEntries.length} consultoras).`);
+  }, [
+    tenants,
+    workspacesByTenant,
+    fsDirectory,
+    platformStaff,
+    user,
+    isAdminUser,
+    buildCrossDevicePayload,
+    recordPlatformAudit,
+    pushToast,
+  ]);
+
   const applyVerifiedPaymentToTenant = useCallback(
     (payment: TenantPayment) => {
-      const spec = SAAS_PLANS[payment.plan];
+      const spec = effectivePlans[payment.plan] || SAAS_PLANS[payment.plan];
       const days = payment.billingCycle === 'anual' ? 365 : 30;
-      const nextRenewal = new Date(Date.now() + 86400000 * days).toISOString();
+      const nextRenewal = payment.periodEndIso
+        ? new Date(`${payment.periodEndIso}T23:59:59`).toISOString()
+        : new Date(Date.now() + 86400000 * days).toISOString();
       const effectiveSeats =
         payment.plan === 'corporativo'
           ? Math.max(CORPORATIVO_BASE_SEATS + 1, payment.consultantCount || spec.maxConsultants)
           : spec.maxConsultants;
-      const effectiveMonthlyFee = calculatePlanMonthlyBaseUsd(payment.plan, effectiveSeats);
+      const effectiveMonthlyFee = calculatePlanMonthlyBaseUsd(
+        payment.plan,
+        effectiveSeats,
+        effectivePlans
+      );
       setTenants((prev) =>
         prev.map((t) =>
           t.id === payment.tenantId
@@ -2230,13 +3164,261 @@ export default function App() {
         )
       );
     },
-    []
+    [effectivePlans]
+  );
+
+  const handleAddSupportStaff = useCallback(
+    async (input: { fullName: string; email: string; roleLabel: string; phone?: string }) => {
+      if (!isPlatformOwnerUser) {
+        throw new Error('Solo el Admin Maestro puede gestionar el equipo de soporte.');
+      }
+      const cleanEmail = input.email.trim().toLowerCase();
+      const cleanPhone = input.phone?.trim() || '';
+      const duplicate = platformStaff.some(
+        (s) => !s.email.includes('•') && s.email.trim().toLowerCase() === cleanEmail
+      );
+      if (duplicate) {
+        throw new Error('Ese correo ya está registrado en el equipo de soporte.');
+      }
+      const encRes = await encryptPiiBatch([
+        { dni: '', email: cleanEmail, phone: cleanPhone, birthDate: '' },
+      ]);
+      const enc = encRes?.[0];
+      const nowIso = new Date().toISOString();
+      const newSupport: PlatformSupportAccount = {
+        id: makeSafeId('sup'),
+        fullName: input.fullName.trim(),
+        email: cleanEmail,
+        emailEnc: enc?.emailEnc,
+        emailMasked: enc?.emailMasked || maskEmailLocal(cleanEmail),
+        emailHash: enc?.emailHash,
+        phone: cleanPhone || undefined,
+        phoneEnc: cleanPhone ? enc?.phoneEnc : undefined,
+        phoneMasked: cleanPhone ? enc?.phoneMasked || maskPhoneLocal(cleanPhone) : undefined,
+        phoneHash: cleanPhone ? enc?.phoneHash : undefined,
+        roleLabel: input.roleLabel.trim() || 'Analista de Soporte y Pagos',
+        status: 'activo',
+        createdBy: maskEmailLocal(otpSession?.email || user?.email || APP_CONFIG.platformOwnerEmail),
+        createdAtIso: nowIso,
+      };
+      const nextList = [newSupport, ...platformStaff];
+      setPlatformStaff(nextList);
+
+      if (usingFirestore && isAdminUser) {
+        await savePlatformSupportToFirestore(newSupport).catch(() => {});
+      }
+
+      const { accessEntries, tenantEntries } = buildCrossDevicePayload([], {}, [newSupport]);
+      void syncCrossDeviceDirectory({
+        accessEntries,
+        tenants: tenantEntries,
+        writeToFirestore: Boolean(usingFirestore && isAdminUser),
+      });
+
+      await recordPlatformAudit({
+        category: 'soporte',
+        targetId: newSupport.id,
+        targetLabel: newSupport.fullName,
+        action: 'ALTA_OPERADOR_SOPORTE',
+        reason: `Autorización de acceso Soporte (${newSupport.roleLabel})`,
+        changes: [
+          {
+            field: 'Operador Soporte',
+            before: '—',
+            after: `${newSupport.fullName} (${newSupport.emailMasked || maskEmailLocal(cleanEmail)})`,
+          },
+        ],
+      });
+
+      pushToast('success', `${newSupport.fullName} autorizado en el Equipo de Soporte Kaypi.`);
+    },
+    [
+      isPlatformOwnerUser,
+      platformStaff,
+      otpSession,
+      user,
+      usingFirestore,
+      isAdminUser,
+      buildCrossDevicePayload,
+      recordPlatformAudit,
+      pushToast,
+    ]
+  );
+
+  const handleToggleSupportStatus = useCallback(
+    async (staffId: string) => {
+      if (!isPlatformOwnerUser) return;
+      const target = platformStaff.find((s) => s.id === staffId);
+      if (!target) return;
+      const nextStatus: 'activo' | 'suspendido' =
+        target.status === 'activo' ? 'suspendido' : 'activo';
+      const updated: PlatformSupportAccount = { ...target, status: nextStatus };
+      setPlatformStaff((prev) => prev.map((s) => (s.id === staffId ? updated : s)));
+
+      if (usingFirestore && isAdminUser) {
+        await savePlatformSupportToFirestore(updated).catch(() => {});
+      }
+
+      const { accessEntries, tenantEntries } = buildCrossDevicePayload([], {}, [updated]);
+      void syncCrossDeviceDirectory({
+        accessEntries,
+        tenants: tenantEntries,
+        writeToFirestore: Boolean(usingFirestore && isAdminUser),
+      });
+
+      await recordPlatformAudit({
+        category: 'soporte',
+        targetId: updated.id,
+        targetLabel: updated.fullName,
+        action: nextStatus === 'suspendido' ? 'SUSPENSION_SOPORTE' : 'REACTIVACION_SOPORTE',
+        reason: `Cambio de estado de operador de soporte a ${nextStatus}`,
+        changes: [{ field: 'Estado acceso', before: target.status, after: nextStatus }],
+      });
+
+      pushToast(
+        nextStatus === 'suspendido' ? 'warning' : 'success',
+        nextStatus === 'suspendido'
+          ? `Acceso de soporte suspendido para ${updated.fullName}.`
+          : `Acceso de soporte reactivado para ${updated.fullName}.`
+      );
+    },
+    [
+      isPlatformOwnerUser,
+      platformStaff,
+      usingFirestore,
+      isAdminUser,
+      buildCrossDevicePayload,
+      recordPlatformAudit,
+      pushToast,
+    ]
+  );
+
+  const handleSaveIsoControl = useCallback(
+    async (updated: IsoControlRecord, previousStatus: IsoControlStatus) => {
+      if (!isPlatformOwnerUser) {
+        pushToast('warning', 'Solo el Director de Plataforma puede actualizar controles ISO.');
+        return;
+      }
+      setIsoControls((prev) =>
+        mergeIsoControlsWithDefaults(
+          prev.some((c) => c.id === updated.id)
+            ? prev.map((c) => (c.id === updated.id ? updated : c))
+            : [...prev, updated]
+        )
+      );
+      if (usingFirestore && isAdminUser) {
+        await saveIsoControlToFirestore(updated);
+      }
+      await recordPlatformAudit({
+        category: 'gobierno',
+        targetId: updated.id,
+        targetLabel: `${updated.standard} · ${updated.code}`,
+        action: 'ACTUALIZACION_CONTROL_ISO',
+        reason: updated.evidenceNote || `Estado actualizado a ${updated.status}`,
+        changes: [
+          { field: 'Estado ISO', before: previousStatus, after: updated.status },
+        ],
+      });
+      pushToast('success', `Control ${updated.code} (${updated.standard}) actualizado y auditado.`);
+    },
+    [isPlatformOwnerUser, usingFirestore, isAdminUser, recordPlatformAudit, pushToast]
+  );
+
+  const handleSaveReleaseTicket = useCallback(
+    async (ticket: ReleaseTicketRecord, isNew: boolean) => {
+      if (!isPlatformOwnerUser) {
+        pushToast('warning', 'Solo el Director de Plataforma puede gestionar pases QA → Producción.');
+        return;
+      }
+      const previous = releaseTickets.find((r) => r.id === ticket.id);
+      setReleaseTickets((prev) => {
+        const next = prev.some((r) => r.id === ticket.id)
+          ? prev.map((r) => (r.id === ticket.id ? ticket : r))
+          : [ticket, ...prev];
+        return next.sort((a, b) =>
+          (b.updatedAtIso || b.createdAtIso || '').localeCompare(a.updatedAtIso || a.createdAtIso || '')
+        );
+      });
+      if (usingFirestore && isAdminUser) {
+        await saveReleaseTicketToFirestore(ticket);
+      }
+      await recordPlatformAudit({
+        category: 'release',
+        targetId: ticket.id,
+        targetLabel: `${ticket.releaseVersion} — ${ticket.title}`,
+        action: isNew ? 'PASE_REGISTRADO' : 'ESTADO_PASE_ACTUALIZADO',
+        reason: `ARD: ${ticket.ardIds.join(', ')} · Proveedores: ${ticket.impactedProviders.join(', ')}`.slice(0, 290),
+        changes: [
+          {
+            field: 'Estado pase',
+            before: previous ? previous.status : 'nuevo',
+            after: ticket.status,
+          },
+        ],
+      });
+      pushToast(
+        'success',
+        isNew
+          ? `Pase ${ticket.releaseVersion} registrado con trazabilidad ARD.`
+          : `Estado del pase ${ticket.releaseVersion} actualizado a ${ticket.status}.`
+      );
+    },
+    [isPlatformOwnerUser, releaseTickets, usingFirestore, isAdminUser, recordPlatformAudit, pushToast]
+  );
+
+  const handleSaveArdItem = useCallback(
+    async (item: ArdRecord, mode: 'create' | 'edit' | 'archive' | 'restore') => {
+      if (!isPlatformOwnerUser) {
+        pushToast('warning', 'Solo el Director de Plataforma puede crear, editar o archivar registros ARD.');
+        return;
+      }
+      const previous = ardItems.find((a) => a.id === item.id);
+      setArdItems((prev) =>
+        mergeArdItemsWithDefaults(
+          prev.some((a) => a.id === item.id)
+            ? prev.map((a) => (a.id === item.id ? item : a))
+            : [...prev, item]
+        )
+      );
+      if (usingFirestore && isAdminUser) {
+        await saveArdItemToFirestore(item);
+      }
+      const actionMap = {
+        create: 'ARD_CREADO',
+        edit: 'ARD_EDITADO',
+        archive: 'ARD_ARCHIVADO',
+        restore: 'ARD_RESTAURADO',
+      } as const;
+      await recordPlatformAudit({
+        category: 'gobierno',
+        targetId: item.id,
+        targetLabel: `${item.code} — ${item.title}`.slice(0, 140),
+        action: actionMap[mode],
+        reason: `${item.togafPhase} · ISO: ${item.isoStandards.join(', ')}`.slice(0, 290),
+        changes: [
+          {
+            field: 'Estado ARD',
+            before: previous ? previous.status : 'nuevo',
+            after: item.status,
+          },
+        ],
+      });
+      const toastMap = {
+        create: `${item.code} creado y sincronizado con dossiers ISO y TOGAF.`,
+        edit: `${item.code} actualizado en el catálogo ARD.`,
+        archive: `${item.code} archivado (oculto de dossiers activos, conservado para auditoría).`,
+        restore: `${item.code} restaurado al catálogo ARD activo.`,
+      } as const;
+      pushToast('success', toastMap[mode]);
+    },
+    [isPlatformOwnerUser, ardItems, usingFirestore, isAdminUser, recordPlatformAudit, pushToast]
   );
 
   const handleCreatePayment = useCallback(
     async (input: NewPaymentInput) => {
       const tenant = tenants.find((t) => t.id === input.tenantId);
       if (!tenant) throw new Error('Consultora no encontrada.');
+      const canVerifyNow = Boolean(input.verifyImmediately) && !isPlatformSupportUser;
       const nowIso = new Date().toISOString();
       const payment: TenantPayment = {
         id: makeSafeId('pay'),
@@ -2245,6 +3427,8 @@ export default function App() {
         plan: input.plan,
         billingCycle: input.billingCycle,
         periodLabel: input.periodLabel,
+        periodStartIso: input.periodStartIso,
+        periodEndIso: input.periodEndIso,
         consultantCount: input.consultantCount,
         amountUsd: input.amountUsd,
         exchangeRate: input.exchangeRate,
@@ -2256,17 +3440,17 @@ export default function App() {
         receiptDataUrl: input.receiptDataUrl,
         receiptFileName: input.receiptFileName,
         receiptSizeKb: input.receiptSizeKb,
-        status: input.verifyImmediately ? 'verificado' : 'pendiente_verificacion',
-        verifiedBy: input.verifyImmediately
-          ? otpSession?.displayName || user?.displayName || 'Backoffice SaaS'
+        status: canVerifyNow ? 'verificado' : 'pendiente_verificacion',
+        verifiedBy: canVerifyNow
+          ? otpSession?.displayName || user?.displayName || 'Admin Maestro Kaypi'
           : undefined,
-        verifiedAtIso: input.verifyImmediately ? nowIso : undefined,
+        verifiedAtIso: canVerifyNow ? nowIso : undefined,
         createdAtIso: nowIso,
       };
 
       setPayments((prev) => [payment, ...prev]);
 
-      if (input.verifyImmediately) {
+      if (canVerifyNow) {
         applyVerifiedPaymentToTenant(payment);
       }
 
@@ -2278,26 +3462,116 @@ export default function App() {
         }
       }
 
+      const planLabel = (effectivePlans[input.plan] || SAAS_PLANS[input.plan]).label;
+      await recordPlatformAudit({
+        category: 'pago',
+        targetId: tenant.id,
+        targetLabel: tenant.name,
+        action: canVerifyNow ? 'PAGO_VERIFICADO' : 'PAGO_REGISTRADO',
+        reason: input.notes || `Comprobante ${input.operationNumber} (${input.periodLabel})`,
+        changes: [
+          {
+            field: 'Período y monto',
+            before: tenant.plan,
+            after: `${planLabel} · ${input.periodLabel} · $${input.amountUsd}`,
+          },
+        ],
+      });
+
       pushToast(
         'success',
-        input.verifyImmediately
-          ? `Pago verificado. ${tenant.name} ahora está activo en plan ${SAAS_PLANS[input.plan].label}.`
-          : `Pago registrado para ${tenant.name} (pendiente de verificación).`
+        canVerifyNow
+          ? `Pago verificado. ${tenant.name} ahora está activo en plan ${planLabel}.`
+          : `Pago registrado para ${tenant.name} (pendiente de revisión y dictamen).`
       );
     },
-    [tenants, user, otpSession, usingFirestore, isAdminUser, applyVerifiedPaymentToTenant, pushToast]
+    [
+      tenants,
+      isPlatformSupportUser,
+      user,
+      otpSession,
+      usingFirestore,
+      isAdminUser,
+      effectivePlans,
+      applyVerifiedPaymentToTenant,
+      recordPlatformAudit,
+      pushToast,
+    ]
+  );
+
+  const handleReviewPayment = useCallback(
+    async (
+      paymentId: string,
+      outcome: PaymentReviewOutcome,
+      reviewNote: string,
+      authMethodLabel?: string
+    ) => {
+      const target = payments.find((p) => p.id === paymentId);
+      if (!target) return;
+      const nowIso = new Date().toISOString();
+      const reviewerLabel =
+        otpSession?.displayName || otpSession?.email || user?.displayName || 'Soporte Kaypi';
+      const updated: TenantPayment = {
+        ...target,
+        status: 'revisado_soporte',
+        reviewedBy: reviewerLabel,
+        reviewedAtIso: nowIso,
+        reviewOutcome: outcome,
+        reviewNote: reviewNote.trim(),
+        reviewAuthMethod: authMethodLabel || 'OTP / Passkey',
+      };
+
+      setPayments((prev) => prev.map((p) => (p.id === paymentId ? updated : p)));
+
+      if (usingFirestore && isAdminUser) {
+        try {
+          await saveTenantPaymentToFirestore(updated);
+        } catch {
+          // Non-blocking fallback
+        }
+      }
+
+      await recordPlatformAudit({
+        category: 'pago',
+        targetId: target.tenantId,
+        targetLabel: target.tenantName,
+        action: 'PRE_REVISION_PAGO_SOPORTE',
+        reason: `${outcome === 'conforme' ? 'Conforme' : 'Observado'}: ${reviewNote.trim()} · [${authMethodLabel || 'OTP/Passkey'}]`,
+        changes: [
+          {
+            field: 'Estado comprobante',
+            before: target.status,
+            after: `revisado_soporte (${outcome})`,
+          },
+        ],
+      });
+
+      pushToast(
+        'info',
+        `Comprobante ${target.operationNumber} marcado como revisado (${outcome === 'conforme' ? 'Conforme' : 'Observado'}). Enviado al Admin Maestro para dictamen final.`
+      );
+    },
+    [payments, otpSession, user, usingFirestore, isAdminUser, recordPlatformAudit, pushToast]
   );
 
   const handleUpdatePaymentStatus = useCallback(
-    async (paymentId: string, status: Exclude<PaymentStatus, 'pendiente_verificacion'>) => {
+    async (
+      paymentId: string,
+      status: 'verificado' | 'rechazado',
+      authMethodLabel?: string
+    ) => {
+      if (isPlatformSupportUser) {
+        throw new Error('Solo el Admin Maestro puede emitir el dictamen final de pagos.');
+      }
       const target = payments.find((p) => p.id === paymentId);
       if (!target) return;
       const nowIso = new Date().toISOString();
       const updated: TenantPayment = {
         ...target,
         status,
-        verifiedBy: otpSession?.displayName || user?.displayName || 'Backoffice SaaS',
+        verifiedBy: otpSession?.displayName || user?.displayName || 'Admin Maestro Kaypi',
         verifiedAtIso: nowIso,
+        finalAuthMethod: authMethodLabel || 'OTP / Passkey',
       };
 
       setPayments((prev) => prev.map((p) => (p.id === paymentId ? updated : p)));
@@ -2314,27 +3588,103 @@ export default function App() {
         }
       }
 
+      const planLabel = (effectivePlans[target.plan] || SAAS_PLANS[target.plan]).label;
+      await recordPlatformAudit({
+        category: 'pago',
+        targetId: target.tenantId,
+        targetLabel: target.tenantName,
+        action: status === 'verificado' ? 'DICTAMEN_FINAL_APROBADO' : 'DICTAMEN_FINAL_RECHAZADO',
+        reason: `Operación ${target.operationNumber} (${target.periodLabel}) · [${authMethodLabel || 'OTP/Passkey'}]`,
+        changes: [
+          {
+            field: 'Dictamen final',
+            before: target.status,
+            after: status,
+          },
+        ],
+      });
+
       pushToast(
         status === 'verificado' ? 'success' : 'warning',
         status === 'verificado'
-          ? `Pago verificado. ${target.tenantName} actualizado al plan ${SAAS_PLANS[target.plan].label}.`
-          : `Pago ${target.operationNumber} marcado como rechazado.`
+          ? `Dictamen final aprobado. ${target.tenantName} actualizado al plan ${planLabel}.`
+          : `Comprobante ${target.operationNumber} rechazado por Admin Maestro.`
       );
     },
-    [payments, otpSession, user, usingFirestore, isAdminUser, applyVerifiedPaymentToTenant, pushToast]
+    [
+      isPlatformSupportUser,
+      payments,
+      otpSession,
+      user,
+      usingFirestore,
+      isAdminUser,
+      effectivePlans,
+      applyVerifiedPaymentToTenant,
+      recordPlatformAudit,
+      pushToast,
+    ]
   );
 
-  const handleEnterTenant = useCallback(
-    (tenantId: string) => {
+  const handleSignTenantContract = useCallback(
+    async (tenantId: string, payload: SignedContractPayload) => {
       const target = tenants.find((t) => t.id === tenantId);
       if (!target) return;
-      setActiveTenantId(tenantId);
-      setSelectedSiteLabel('Remoto');
-      setRole('admin');
-      pushToast('info', `Entorno activo: ${target.name} (${tenantSubdomainUrl(target.slug)}).`);
+      const baseContract =
+        target.contract || createInitialTenantContract(target.slug, platformConfig.legalProvider);
+      const updatedTenant: ConsultoraTenant = {
+        ...target,
+        contract: {
+          ...baseContract,
+          status: 'firmado',
+          signedAtIso: payload.signedAtIso,
+          signerName: payload.signerName,
+          signerRole: payload.signerRole,
+          signerDniMasked: payload.signerDniMasked,
+          signerEmailMasked: payload.signerEmailMasked,
+          authMethod: payload.authMethod,
+          documentHash: payload.documentHash,
+          acceptedNda: payload.acceptedNda,
+          acceptedDataProtection: payload.acceptedDataProtection,
+          acceptedServiceTerms: payload.acceptedServiceTerms,
+        },
+      };
+
+      setTenants((prev) => prev.map((t) => (t.id === tenantId ? updatedTenant : t)));
+
+      if (usingFirestore && isAdminUser) {
+        await saveTenantToFirestore(updatedTenant).catch(() => {});
+      }
+
+      await recordPlatformAudit({
+        category: 'contrato',
+        targetId: updatedTenant.id,
+        targetLabel: updatedTenant.name,
+        action: 'FIRMA_CONTRATO_SAAS_NDA',
+        reason: `Contrato ${baseContract.contractCode} firmado electrónicamente por ${payload.signerName} (${payload.signerRole}) · SHA-256 ${payload.documentHash.slice(0, 12)}…`,
+        changes: [
+          {
+            field: 'Estado contrato',
+            before: baseContract.status,
+            after: `firmado (${payload.authMethod})`,
+          },
+        ],
+      });
+
+      pushToast(
+        'success',
+        `Contrato ${baseContract.contractCode} firmado electrónicamente. ¡Bienvenido a Kaypi!`
+      );
     },
-    [tenants, pushToast]
+    [
+      tenants,
+      platformConfig.legalProvider,
+      usingFirestore,
+      isAdminUser,
+      recordPlatformAudit,
+      pushToast,
+    ]
   );
+
 
   const handleToggleTenantStatus = useCallback(
     (tenantId: string, nextStatus: TenantStatus) => {
@@ -2449,7 +3799,7 @@ export default function App() {
           darkMode={darkMode}
           onToggleTheme={() => setDarkMode((prev) => !prev)}
           tenants={tenants}
-          exchangeRate={simulatorConfig.exchangeRate}
+          exchangeRate={platformConfig.exchangeRate || simulatorConfig.exchangeRate}
           initialRequestedSlug={prefillLeadSlug}
           onOpenLogin={(tenantId, initialIdentifier) => {
             if (tenantId) setActiveTenantId(tenantId);
@@ -2482,6 +3832,7 @@ export default function App() {
         onToggleTheme={() => setDarkMode((prev) => !prev)}
         tenants={tenants}
         activeTenant={activeTenant}
+        supportStaff={platformStaff}
         onSelectTenant={(tenantId) => setActiveTenantId(tenantId)}
         onResolvedRemoteUser={hydrateRemoteAccessUser}
         initialIdentifier={prefillLoginIdentifier}
@@ -2502,25 +3853,38 @@ export default function App() {
   const displayName = user?.displayName || otpSession?.displayName || 'Consultor';
   const displayEmail = user?.email || otpSession?.email || '';
 
-  const roleOptions: Array<{
+  const viewingContractTenant = viewingContractTenantId
+    ? tenants.find((t) => t.id === viewingContractTenantId) || null
+    : null;
+  const mustSignManagerContract = Boolean(
+    !hasBackofficeAccess &&
+      otpSession?.kind === 'master_otp' &&
+      activeTenant?.contract &&
+      activeTenant.contract.status !== 'firmado'
+  );
+
+  const allowedRoles: Array<{
     id: UserRole;
     label: string;
     shortLabel: string;
     icon: React.ComponentType<{ className?: string }>;
-  }> = [
-    ...(isPlatformOwnerUser
-      ? [{ id: 'backoffice' as UserRole, label: 'Backoffice SaaS', shortLabel: 'SaaS', icon: Globe }]
-      : []),
-    { id: 'colaborador', label: 'Colaborador', shortLabel: 'Asistencia', icon: CheckCircle2 },
-    { id: 'lider', label: 'Líder / PM', shortLabel: 'Equipo', icon: Users },
-    { id: 'admin', label: 'Admin / RR.HH.', shortLabel: 'RR.HH.', icon: ClipboardCheck },
-  ];
-
-  const allowedRoles = isAdminUser
-    ? roleOptions
-    : isLeaderUser
-      ? roleOptions.filter((r) => r.id === 'colaborador' || r.id === 'lider')
-      : roleOptions.filter((r) => r.id === 'colaborador');
+  }> = isPlatformOwnerUser
+    ? [{ id: 'backoffice', label: 'Cartera SaaS', shortLabel: 'Cartera', icon: Globe }]
+    : isPlatformSupportUser
+      ? [{ id: 'backoffice', label: 'Soporte Kaypi', shortLabel: 'Soporte', icon: Globe }]
+      : isMasterAdminUser
+        ? [
+            { id: 'admin', label: 'Gestión', shortLabel: 'Gestión', icon: ClipboardCheck },
+            { id: 'lider', label: 'Aprobaciones', shortLabel: 'Equipo', icon: Users },
+          ]
+        : isAdminUser
+          ? [{ id: 'admin', label: 'RR.HH.', shortLabel: 'RR.HH.', icon: ClipboardCheck }]
+          : isLeaderUser
+            ? [
+                { id: 'lider', label: 'Líder / PM', shortLabel: 'Equipo', icon: Users },
+                { id: 'colaborador', label: 'Mi asistencia', shortLabel: 'Asistencia', icon: CheckCircle2 },
+              ]
+            : [{ id: 'colaborador', label: 'Mi asistencia', shortLabel: 'Asistencia', icon: CheckCircle2 }];
 
   const decryptRole: 'PLATFORM_OWNER' | 'ADMIN_MAESTRO' | 'ADMIN_RRHH' = isPlatformOwnerUser
     ? 'PLATFORM_OWNER'
@@ -2529,28 +3893,46 @@ export default function App() {
       : 'ADMIN_RRHH';
 
   return (
-    <div className="min-h-screen bg-[#F4F5F7] dark:bg-[#1D2125] flex flex-col">
-      {/* Minimalist Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF]/95 dark:bg-[#22272B]/95 backdrop-blur-md">
+    <div className="min-h-screen bg-[#F7F8FA] dark:bg-[#1D2125] flex flex-col">
+      {/* Minimalist Kaypi Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-[#E4E6EB] dark:border-[#2C333A] bg-[#FFFFFF]/95 dark:bg-[#22272B]/95 backdrop-blur-md">
         <div className="mx-auto max-w-6xl px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
-            <span className="flex h-7 w-7 items-center justify-center rounded-md bg-[#0052CC] dark:bg-[#579DFF]">
-              <Activity className="h-4 w-4 text-white dark:text-[#1D2125]" />
-            </span>
-            <div className="flex items-baseline gap-2">
-              <span className="text-base font-bold tracking-tight text-[#172B4D] dark:text-[#B6C2CF]">
+          <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+            <KaypiLogoMark size="sm" />
+            <div className="flex items-center gap-2">
+              <span className="text-base font-bold tracking-tight text-[#172B4D] dark:text-[#F1F5F9]">
                 {APP_CONFIG.appName}
               </span>
-              <span className="hidden sm:inline text-xs text-[#5E6C84] dark:text-[#8C9BAB] truncate max-w-[200px]">
-                · {activeTenant.name}
-              </span>
+              {role !== 'backoffice' && otpSession?.memberships && otpSession.memberships.length > 1 ? (
+                <select
+                  aria-label="Cambiar de consultora"
+                  value={activeTenant.id}
+                  onChange={(e) => {
+                    const target = otpSession.memberships?.find((m) => m.tenantId === e.target.value);
+                    if (target) handleSwitchConsultoraMembership(target);
+                  }}
+                  className="rounded-lg border border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] px-2.5 py-1 text-xs font-medium text-[#172B4D] dark:text-[#E2E8F0] max-w-[175px] truncate"
+                >
+                  {otpSession.memberships
+                    .filter((m) => m.status !== 'inactivo')
+                    .map((m) => (
+                      <option key={m.tenantId} value={m.tenantId}>
+                        {m.tenantName}
+                      </option>
+                    ))}
+                </select>
+              ) : (
+                <span className="hidden sm:inline text-xs text-[#5E6C84] dark:text-[#8C9BAB] truncate max-w-[200px]">
+                  · {role === 'backoffice' ? (isPlatformSupportUser ? 'Soporte Kaypi' : 'Cartera SaaS') : activeTenant.name}
+                </span>
+              )}
             </div>
           </div>
 
           {allowedRoles.length > 1 && (
             <nav
-              aria-label="Selector de rol"
-              className="hidden md:flex items-center gap-1 rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125] p-1 border border-[#DFE1E6] dark:border-[#38414A]"
+              aria-label="Selector de vista"
+              className="hidden md:flex items-center gap-1 rounded-xl bg-[#F7F8FA] dark:bg-[#1D2125] p-1 border border-[#E4E6EB] dark:border-[#38414A]"
             >
               {allowedRoles.map((opt) => {
                 const active = role === opt.id;
@@ -2559,10 +3941,10 @@ export default function App() {
                     key={opt.id}
                     type="button"
                     onClick={() => setRole(opt.id)}
-                    className={`px-3 py-1.5 rounded-md text-xs font-medium transition whitespace-nowrap shrink-0 ${
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition whitespace-nowrap shrink-0 ${
                       active
                         ? 'bg-[#FFFFFF] dark:bg-[#22272B] text-[#0052CC] dark:text-[#579DFF] shadow-xs'
-                        : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]'
+                        : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#F1F5F9]'
                     }`}
                   >
                     {opt.label}
@@ -2574,11 +3956,14 @@ export default function App() {
           )}
 
           <div className="flex items-center gap-2 shrink-0">
+            <span className="hidden lg:inline text-xs text-[#5E6C84] dark:text-[#8C9BAB] truncate max-w-[180px] pr-1">
+              {displayName}
+            </span>
             <PWAInstallButton />
             <button
               type="button"
               onClick={() => setDarkMode((prev) => !prev)}
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-md border border-[#DFE1E6] dark:border-[#38414A] text-[#5E6C84] dark:text-[#8C9BAB] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition"
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border border-[#E4E6EB] dark:border-[#38414A] text-[#5E6C84] dark:text-[#8C9BAB] hover:bg-[#F7F8FA] dark:hover:bg-[#2C333A] transition"
               aria-label="Cambiar entre modo claro y oscuro"
             >
               {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -2586,7 +3971,7 @@ export default function App() {
             <button
               type="button"
               onClick={handleSignOut}
-              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-md border border-[#DFE1E6] dark:border-[#38414A] text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#DE350B] dark:hover:text-[#F87168] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition"
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border border-[#E4E6EB] dark:border-[#38414A] text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#DE350B] dark:hover:text-[#F87168] hover:bg-[#F7F8FA] dark:hover:bg-[#2C333A] transition"
               aria-label="Cerrar sesión"
               title={`Salir (${displayEmail})`}
             >
@@ -2597,53 +3982,38 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 mx-auto w-full max-w-6xl px-3.5 sm:px-6 pt-4 sm:pt-6 pb-24 md:pb-10 space-y-4 sm:space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
-          {/* Mobile single-line context */}
-          <p className="md:hidden text-xs text-[#5E6C84] dark:text-[#8C9BAB] truncate">
-            <strong className="font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-              {role === 'backoffice'
-                ? 'Backoffice SaaS'
-                : role === 'colaborador'
-                  ? 'Asistencia'
-                  : role === 'lider'
-                    ? 'Equipo y aprobaciones'
-                    : 'RR.HH.'}
-            </strong>
-            {role !== 'backoffice' ? ` · ${activeTenant.name}` : ''}
-          </p>
+      <main className="flex-1 mx-auto w-full max-w-6xl px-4 sm:px-6 pt-5 sm:pt-7 pb-24 md:pb-12 space-y-5 sm:space-y-6">
+        {role !== 'backoffice' && role !== 'colaborador' && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3">
+            <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] truncate">
+              <strong className="font-semibold text-[#172B4D] dark:text-[#F1F5F9]">
+                {activeTenant.name}
+              </strong>
+              {' · '}
+              <span className="font-mono">{tenantSubdomainUrl(activeTenant.slug)}</span>
+              {' · '}
+              <span>
+                {role === 'lider'
+                  ? 'Líder / PM'
+                  : isMasterAdminUser
+                    ? 'Gerente de Servicio'
+                    : 'Recursos Humanos'}
+              </span>
+            </p>
 
-          {/* Desktop full context */}
-          <p className="hidden md:block text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-            Vista activa:{' '}
-            <strong className="font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-              {role === 'backoffice'
-                ? 'Backoffice SaaS — Dueño de Plataforma'
-                : role === 'colaborador'
-                  ? 'Colaborador (Consultor)'
-                  : role === 'lider'
-                    ? 'Líder / PM — Panel de Equipo y Aprobaciones'
-                    : isMasterAdminUser
-                      ? 'Admin Maestro (Gerente de Servicio) — Gobernanza Total'
-                      : 'Admin / RR.HH. — Padrón, Sedes y Auditoría'}
-            </strong>
-            {role !== 'backoffice' ? ` · ${tenantSubdomainUrl(activeTenant.slug)}` : ''}
-            {` · ${displayName}`}
-            {!usingFirestore ? ' · Sesión OTP local' : ' · Firestore en línea'}
-          </p>
-
-          {usingFirestore && !isSeeded && activeTenant.id === 'idm_technology' && role !== 'backoffice' && (
-            <button
-              type="button"
-              disabled={seeding}
-              onClick={handleSeedDemo}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#0052CC]/30 dark:border-[#579DFF]/40 bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-1.5 text-xs font-medium text-[#0052CC] dark:text-[#579DFF] hover:bg-[#0052CC]/5 transition self-start sm:self-auto min-h-[36px]"
-            >
-              {seeding ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
-              Cargar datos de demostración
-            </button>
-          )}
-        </div>
+            {usingFirestore && !isSeeded && activeTenant.id === 'idm_technology' && (
+              <button
+                type="button"
+                disabled={seeding}
+                onClick={handleSeedDemo}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#0052CC]/30 dark:border-[#579DFF]/40 bg-[#FFFFFF] dark:bg-[#22272B] px-3 py-1.5 text-xs font-medium text-[#0052CC] dark:text-[#579DFF] hover:bg-[#0052CC]/5 transition self-start sm:self-auto min-h-[36px]"
+              >
+                {seeding ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
+                Cargar datos de demostración
+              </button>
+            )}
+          </div>
+        )}
 
         {firestoreBannerError && role !== 'backoffice' && (
           <div className="rounded-lg border border-[#FF991F]/40 bg-[#FFFFFF] dark:bg-[#22272B] px-4 py-3 text-xs text-[#172B4D] dark:text-[#B6C2CF]">
@@ -2651,26 +4021,47 @@ export default function App() {
           </div>
         )}
 
-        {role === 'backoffice' && isPlatformOwnerUser && (
+        {role === 'backoffice' && hasBackofficeAccess && (
           <PlatformBackofficeView
             tenants={tenants}
             payments={payments}
             leads={leads}
             simulatorConfig={simulatorConfig}
-            activeTenantId={activeTenant.id}
+            platformConfig={platformConfig}
+            effectivePlans={effectivePlans}
+            platformAuditLogs={platformAuditLogs}
             consultantCounts={consultantCounts}
+            ownerEmail={APP_CONFIG.platformOwnerEmail}
+            actorEmail={displayEmail}
+            isSupportMode={isPlatformSupportUser}
+            supportStaff={platformStaff}
+            onAddSupportStaff={handleAddSupportStaff}
+            onToggleSupportStatus={handleToggleSupportStatus}
             onSimulatorChange={setSimulatorConfig}
             onCreateTenant={handleCreateTenant}
-            onEnterTenant={handleEnterTenant}
+            onUpdateTenant={handleUpdateTenant}
+            onSavePlanOverride={handleSavePlanOverride}
+            onSavePlatformConfig={handleSavePlatformConfig}
+            onResyncDirectory={handleResyncDirectory}
             onToggleTenantStatus={handleToggleTenantStatus}
             onExtendTrial={handleExtendTrial}
             onCreatePayment={handleCreatePayment}
+            onReviewPayment={handleReviewPayment}
             onUpdatePaymentStatus={handleUpdatePaymentStatus}
+            onOpenContract={(t) => setViewingContractTenantId(t.id)}
             onUpdateLeadStatus={handleUpdateLeadStatus}
+            onAddStaffAccount={handleAddTenantStaff}
+            onToggleStaffStatus={handleToggleTenantStaffStatus}
+            isoControls={isoControls}
+            releaseTickets={releaseTickets}
+            ardItems={ardItems}
+            onSaveIsoControl={handleSaveIsoControl}
+            onSaveReleaseTicket={handleSaveReleaseTicket}
+            onSaveArdItem={handleSaveArdItem}
           />
         )}
 
-        {role === 'colaborador' && (
+        {role === 'colaborador' && !hasBackofficeAccess && (
           <CollaboratorView
             member={currentMember}
             attendance={attendance}
@@ -2694,7 +4085,7 @@ export default function App() {
           />
         )}
 
-        {role === 'lider' && isLeaderUser && (
+        {role === 'lider' && isLeaderUser && !hasBackofficeAccess && (
           <LeaderView
             members={teamMembers}
             adjustments={adjustments}
@@ -2705,7 +4096,7 @@ export default function App() {
           />
         )}
 
-        {role === 'admin' && isAdminUser && (
+        {role === 'admin' && isAdminUser && !hasBackofficeAccess && (
           <AdminView
             tenant={activeTenant}
             tenantName={activeTenant.name}
@@ -2721,6 +4112,7 @@ export default function App() {
             decryptRole={decryptRole}
             availableClients={activeTenant.clients}
             availableSites={siteOptionLabels}
+            openManualEmployeeSignal={openManualEmployeeSignal}
             onAddSite={handleAddSite}
             onImportEmployees={handleImportEmployees}
             onUpdateCollaboratorTemplate={handleUpdateCollaboratorTemplate}
@@ -2728,6 +4120,7 @@ export default function App() {
             onAuditPiiReveal={handleAuditPiiReveal}
             onAddStaffAccount={handleAddTenantStaff}
             onToggleStaffStatus={handleToggleTenantStaffStatus}
+            onOpenContract={() => setViewingContractTenantId(activeTenant.id)}
           />
         )}
       </main>
@@ -2736,7 +4129,7 @@ export default function App() {
         <div className="mx-auto max-w-6xl px-6 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
           <span>Cumplimiento Ley N° 29733 · Cifrado PII AES-256-GCM · Sin rastreo GPS continuo</span>
           <span className="font-mono">
-            {APP_CONFIG.appName} · {tenantSubdomainUrl(activeTenant.slug)}
+            {APP_CONFIG.appName} · {role === 'backoffice' ? 'Cartera SaaS' : tenantSubdomainUrl(activeTenant.slug)}
             {!APP_CONFIG.isProduction ? ` · ${APP_CONFIG.envLabel}` : ''}
           </span>
         </div>
@@ -2823,8 +4216,123 @@ export default function App() {
       {activeEmployeeForOnboarding && (
         <OnboardingModal
           employee={activeEmployeeForOnboarding}
+          tenantId={activeTenant.id}
+          tenantName={activeTenant.name}
           siteOptions={siteOptionLabels}
           onComplete={handleCompleteOnboarding}
+        />
+      )}
+
+      {!hasBackofficeAccess &&
+        !mustSignManagerContract &&
+        isAdminUser &&
+        role === 'admin' &&
+        !hrOnboardingDismissed &&
+        !activeTenant.hrOnboarded &&
+        typeof window !== 'undefined' &&
+        window.localStorage.getItem(
+          `pulsecheck_hr_onboarded_${APP_CONFIG.appEnv}_${activeTenant.id}_${(displayEmail || 'admin').toLowerCase()}`
+        ) !== '1' && (
+          <HrOnboardingModal
+            tenant={activeTenant}
+            userDisplayName={displayName}
+            userRoleLabel={isMasterAdminUser ? 'Gerente de Servicio' : 'Recursos Humanos'}
+            defaultSites={platformConfig.defaultSiteOptions}
+            onSkip={() => {
+              window.localStorage.setItem(
+                `pulsecheck_hr_onboarded_${APP_CONFIG.appEnv}_${activeTenant.id}_${(displayEmail || 'admin').toLowerCase()}`,
+                '1'
+              );
+              setHrOnboardingDismissed(true);
+            }}
+            onComplete={async (updates, nextAction: HrOnboardingFinishAction) => {
+              const updatedTenant: ConsultoraTenant = {
+                ...activeTenant,
+                name: updates.name,
+                headquarters: updates.headquarters,
+                domains: updates.domains,
+                clients: updates.clients,
+                hrOnboarded: true,
+              };
+              const changes: PlatformAuditChange[] = [];
+              if (updates.name !== activeTenant.name) {
+                changes.push({ field: 'Nombre', before: activeTenant.name, after: updates.name });
+              }
+              if (updates.headquarters !== activeTenant.headquarters) {
+                changes.push({
+                  field: 'Sede principal',
+                  before: activeTenant.headquarters,
+                  after: updates.headquarters,
+                });
+              }
+              if (updates.domains.join(', ') !== (activeTenant.domains || []).join(', ')) {
+                changes.push({
+                  field: 'Dominios',
+                  before: (activeTenant.domains || []).join(', '),
+                  after: updates.domains.join(', '),
+                });
+              }
+              if (updates.clients.join(', ') !== (activeTenant.clients || []).join(', ')) {
+                changes.push({
+                  field: 'Clientes',
+                  before: (activeTenant.clients || []).join(', '),
+                  after: updates.clients.join(', '),
+                });
+              }
+              setTenants((prev) => prev.map((t) => (t.id === updatedTenant.id ? updatedTenant : t)));
+              if (usingFirestore && isAdminUser) {
+                await saveTenantToFirestore(updatedTenant).catch(() => {});
+              }
+              if (changes.length > 0) {
+                await recordPlatformAudit({
+                  category: 'consultora',
+                  targetId: updatedTenant.id,
+                  targetLabel: updatedTenant.name,
+                  action: 'ONBOARDING_RRHH',
+                  reason: 'Configuración inicial completada en onboarding de RR.HH.',
+                  changes,
+                });
+              }
+              window.localStorage.setItem(
+                `pulsecheck_hr_onboarded_${APP_CONFIG.appEnv}_${activeTenant.id}_${(displayEmail || 'admin').toLowerCase()}`,
+                '1'
+              );
+              setHrOnboardingDismissed(true);
+              if (nextAction === 'manual_employee') {
+                setOpenManualEmployeeSignal((n) => n + 1);
+                pushToast('success', '¡Listo! Ya puedes registrar a tu primer colaborador.');
+              } else if (nextAction === 'excel_template') {
+                pushToast('success', 'Configuración guardada y plantilla Excel descargada.');
+              } else {
+                pushToast('success', `Espacio de ${updatedTenant.name} listo para gestionar.`);
+              }
+            }}
+          />
+        )}
+
+      {mustSignManagerContract && activeTenant && activeTenant.contract && (
+        <ContractModal
+          mode="sign"
+          tenant={activeTenant}
+          contract={activeTenant.contract}
+          provider={platformConfig.legalProvider}
+          signerEmail={otpSession?.email || activeTenant.managerEmail}
+          signerEmailEnc={otpSession?.emailEnc || activeTenant.managerEmailEnc}
+          signerDefaultName={otpSession?.displayName || activeTenant.managerName}
+          onSigned={(payload) => handleSignTenantContract(activeTenant.id, payload)}
+        />
+      )}
+
+      {!mustSignManagerContract && viewingContractTenant && (
+        <ContractModal
+          mode="view"
+          tenant={viewingContractTenant}
+          contract={
+            viewingContractTenant.contract ||
+            createInitialTenantContract(viewingContractTenant.slug, platformConfig.legalProvider)
+          }
+          provider={platformConfig.legalProvider}
+          onClose={() => setViewingContractTenantId(null)}
         />
       )}
 

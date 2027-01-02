@@ -170,7 +170,7 @@ export function createDefaultTenants(): ConsultoraTenant[] {
       slug: 'idm',
       name: APP_CONFIG.tenantName,
       ruc: '20601234567',
-      domains: [APP_CONFIG.tenantDomain],
+      domains: Array.from(new Set([APP_CONFIG.tenantDomain, 'idmtechnology.com.pe'])),
       clients: [...APP_CONFIG.clients],
       headquarters: APP_CONFIG.headquartersLabel,
       plan: 'enterprise',

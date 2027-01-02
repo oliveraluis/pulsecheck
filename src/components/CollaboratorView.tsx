@@ -2,12 +2,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Building2,
   CalendarDays,
-  CheckCircle2,
   ChevronDown,
   Clock,
   Fingerprint,
   Laptop,
   MapPin,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import { APP_CONFIG } from '../config/appConfig';
@@ -39,8 +39,10 @@ interface CollaboratorViewProps {
   loading: boolean;
 }
 
+type SecondaryTab = 'historial' | 'solicitudes';
+
 const DEFAULT_SCENARIOS = APP_CONFIG.defaultSiteOptions;
-const MOBILE_INITIAL_RECORDS = 5;
+const INITIAL_VISIBLE_RECORDS = 5;
 
 function auditStatusLabel(status: AuditStatus): { label: string; colorClass: string } {
   switch (status) {
@@ -49,16 +51,18 @@ function auditStatusLabel(status: AuditStatus): { label: string; colorClass: str
     case 'ajustado_aprobado':
       return { label: 'Ajustado', colorClass: 'text-[#0052CC] dark:text-[#579DFF]' };
     case 'en_revision':
-      return { label: 'En revisión', colorClass: 'text-[#FF991F] dark:text-[#F5CD47]' };
+      return { label: 'En revisión', colorClass: 'text-[#B36B00] dark:text-[#F5CD47]' };
     case 'observado':
       return { label: 'Observado', colorClass: 'text-[#DE350B] dark:text-[#F87168]' };
   }
 }
 
-function shortValidationMethod(method: string): string {
-  if (method === 'DEVICE_UNLOCK' || method.startsWith('PASSKEY')) return 'Passkey';
-  if (method === 'OTP_WEB') return 'OTP';
-  return method;
+function humanValidationMethod(method: string): string {
+  const upper = (method || '').toUpperCase();
+  if (upper === 'DEVICE_UNLOCK' || upper.startsWith('PASSKEY')) return 'Biometría';
+  if (upper === 'OTP_WEB' || upper.includes('OTP')) return 'Código OTP';
+  if (upper.includes('AJUSTE') || upper.includes('IA')) return 'Ajuste aprobado';
+  return 'Verificado';
 }
 
 function leaveStatusMeta(status: LeaveStatus): { label: string; colorClass: string } {
@@ -68,7 +72,7 @@ function leaveStatusMeta(status: LeaveStatus): { label: string; colorClass: stri
     case 'observado':
       return { label: 'Observada', colorClass: 'text-[#DE350B] dark:text-[#F87168]' };
     default:
-      return { label: 'Pendiente', colorClass: 'text-[#FF991F] dark:text-[#F5CD47]' };
+      return { label: 'Pendiente', colorClass: 'text-[#B36B00] dark:text-[#F5CD47]' };
   }
 }
 
@@ -88,7 +92,8 @@ export const CollaboratorView: React.FC<CollaboratorViewProps> = ({
   loading,
 }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [showAllMobileHistory, setShowAllMobileHistory] = useState(false);
+  const [activeTab, setActiveTab] = useState<SecondaryTab>('historial');
+  const [showAllHistory, setShowAllHistory] = useState(false);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -97,12 +102,16 @@ export const CollaboratorView: React.FC<CollaboratorViewProps> = ({
 
   const ownAttendance = useMemo(() => {
     if (!member) return [];
-    return attendance.filter((r) => r.memberId === member.id || r.anonymizedId === member.anonymizedId);
+    return attendance.filter(
+      (r) => r.memberId === member.id || r.anonymizedId === member.anonymizedId
+    );
   }, [attendance, member]);
 
   const ownLeaves = useMemo(() => {
     if (!member) return [];
-    return leaves.filter((l) => l.memberId === member.id || l.anonymizedId === member.anonymizedId);
+    return leaves.filter(
+      (l) => l.memberId === member.id || l.anonymizedId === member.anonymizedId
+    );
   }, [leaves, member]);
 
   const activeRecord = useMemo(
@@ -111,7 +120,10 @@ export const CollaboratorView: React.FC<CollaboratorViewProps> = ({
   );
 
   const scenarioOptions = useMemo(() => {
-    const base = defaultSiteOptions && defaultSiteOptions.length > 0 ? defaultSiteOptions : DEFAULT_SCENARIOS;
+    const base =
+      defaultSiteOptions && defaultSiteOptions.length > 0
+        ? defaultSiteOptions
+        : DEFAULT_SCENARIOS;
     const names = new Set<string>(base);
     for (const s of sites) {
       if (s.active) names.add(s.name);
@@ -142,68 +154,65 @@ export const CollaboratorView: React.FC<CollaboratorViewProps> = ({
     [nowMs]
   );
 
-  const firstName = member?.displayName.split(' ')[0] || 'Consultor';
-  const currentTime = new Date(nowMs)
-    .toLocaleTimeString('es-PE', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: true,
-    })
-    .toUpperCase();
+  const currentClock = useMemo(
+    () =>
+      new Date(nowMs).toLocaleTimeString('es-PE', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }),
+    [nowMs]
+  );
 
-  const mobileRecords = showAllMobileHistory
+  const firstName = member?.displayName.split(' ')[0] || 'Hola';
+  const displayedSite = activeRecord ? activeRecord.siteLabel : selectedSiteLabel;
+  const visibleRecords = showAllHistory
     ? ownAttendance.slice(0, 12)
-    : ownAttendance.slice(0, MOBILE_INITIAL_RECORDS);
+    : ownAttendance.slice(0, INITIAL_VISIBLE_RECORDS);
 
   return (
-    <div className="space-y-5 sm:space-y-8">
-      {/* Main zero-friction hero card */}
-      <section className="mx-auto max-w-2xl rounded-2xl sm:rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] p-5 sm:p-10 text-center">
-        <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] capitalize">
-          {formattedDate} · {currentTime}
+    <div className="mx-auto max-w-3xl space-y-6 sm:space-y-8">
+      {/* Ultra-focused daily check-in hero: greeting, clock, modality, ONE CTA */}
+      <section className="mx-auto max-w-xl rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] px-6 py-8 sm:px-10 sm:py-11 text-center shadow-[0_1px_2px_rgba(9,30,66,0.04)]">
+        <p className="text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB] capitalize">
+          {formattedDate}
         </p>
-        <h1 className="mt-1.5 text-xl sm:text-3xl font-semibold tracking-tight text-[#172B4D] dark:text-[#B6C2CF] text-balance">
+        <h1 className="mt-1.5 text-2xl sm:text-3xl font-semibold tracking-tight text-[#172B4D] dark:text-[#E2E8F0] text-balance">
           {greeting}, {firstName}
         </h1>
-        <p className="mt-1 text-xs sm:text-sm text-[#5E6C84] dark:text-[#8C9BAB]">
-          {member ? `${member.roleTitle} · ${member.clientName}` : 'Listo para registrar tu jornada'}
-        </p>
-        {member && (member.chapter || member.standardDailyHours) && (
-          <p className="mt-1 text-[11px] text-[#5E6C84] dark:text-[#8C9BAB]">
-            Plantilla base: <span className="font-mono tabular-nums font-medium text-[#172B4D] dark:text-[#B6C2CF]">{member.standardDailyHours || 8} h</span>
-            {member.chapter ? ` · ${member.chapter}` : ''}
-            {member.chapterLead ? ` · ${member.chapterLead}` : ''}
-          </p>
-        )}
 
-        {/* Live Counter */}
-        <div className="mt-5 sm:mt-8">
-          <p className="text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
-            {activeRecord ? 'Jornada activa' : 'Contador de jornada'}
-          </p>
-          <div className="mt-1 font-mono text-4xl sm:text-5xl font-semibold tracking-tight tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
-            {formatDuration(elapsedSeconds)}
+        {/* Crisp Tabular Clock */}
+        <div className="mt-7 sm:mt-8">
+          <div className="font-mono text-5xl sm:text-6xl font-semibold tracking-tight tabular-nums text-[#172B4D] dark:text-[#F1F5F9]">
+            {activeRecord ? formatDuration(elapsedSeconds) : currentClock}
           </div>
-          {activeRecord && (
-            <p className="mt-1.5 text-xs text-[#00875A] dark:text-[#4BCE97]">
-              Entrada {activeRecord.checkInDisplay} · {activeRecord.siteLabel}
-            </p>
-          )}
+          <div className="mt-2.5 flex items-center justify-center gap-2 text-xs">
+            {activeRecord ? (
+              <span className="inline-flex items-center gap-1.5 font-medium text-[#00875A] dark:text-[#4BCE97]">
+                <span className="h-2 w-2 rounded-full bg-[#00875A] dark:bg-[#4BCE97]" />
+                En jornada desde {activeRecord.checkInDisplay}
+              </span>
+            ) : (
+              <span className="text-[#5E6C84] dark:text-[#8C9BAB]">
+                Listo para iniciar tu jornada
+              </span>
+            )}
+          </div>
         </div>
 
-        {/* Business Site Label Selector (NO GPS coordinates) */}
-        <div className="mt-5 sm:mt-7">
-          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mb-2">
-            Modalidad de hoy (sin coordenadas GPS)
+        {/* Clean Work Modality Selector */}
+        <div className="mt-7 sm:mt-8">
+          <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mb-2.5">
+            {activeRecord ? 'Modalidad activa' : 'Elige tu modalidad de hoy'}
           </p>
           <div className="flex flex-wrap items-center justify-center gap-2">
             {scenarioOptions.map((label) => {
-              const displayedSite = activeRecord ? activeRecord.siteLabel : selectedSiteLabel;
               const isSelected = displayedSite === label;
-              const Icon = label.toLowerCase().includes('remoto')
+              const lower = label.toLowerCase();
+              const Icon = lower.includes('remoto')
                 ? Laptop
-                : label.toLowerCase().includes('cliente')
+                : lower.includes('cliente')
                   ? MapPin
                   : Building2;
               return (
@@ -212,27 +221,27 @@ export const CollaboratorView: React.FC<CollaboratorViewProps> = ({
                   type="button"
                   disabled={Boolean(activeRecord)}
                   onClick={() => onSelectSiteLabel(label)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg sm:rounded-md border px-3 py-2 text-xs font-medium transition min-h-[44px] sm:min-h-[40px] disabled:opacity-60 ${
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium transition min-h-[40px] disabled:opacity-65 ${
                     isSelected
                       ? 'border-[#0052CC] dark:border-[#579DFF] bg-[#0052CC]/8 dark:bg-[#579DFF]/15 text-[#0052CC] dark:text-[#579DFF]'
-                      : 'border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7] dark:bg-[#1D2125] text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#B6C2CF]'
+                      : 'border-[#E4E6EB] dark:border-[#38414A] bg-[#F7F8FA] dark:bg-[#1D2125] text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#E2E8F0]'
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate max-w-[190px] sm:max-w-[210px]">{label}</span>
+                  <span className="truncate max-w-[185px]">{label}</span>
                 </button>
               );
             })}
           </div>
         </div>
 
-        {/* Primary high-contrast CTA + AI Justification + Vacations */}
-        <div className="mt-6 sm:mt-8 flex flex-col sm:flex-row sm:flex-wrap items-center justify-center gap-2.5 sm:gap-3">
+        {/* ONE Primary CTA Button */}
+        <div className="mt-7 sm:mt-8">
           <button
             type="button"
             disabled={!member || loading}
             onClick={() => onTriggerClock(activeRecord ? 'check_out' : 'check_in')}
-            className={`w-full sm:w-auto min-w-[220px] inline-flex items-center justify-center gap-2.5 rounded-xl sm:rounded-lg px-7 py-3.5 text-base font-semibold transition active:scale-[0.99] min-h-[52px] disabled:opacity-50 ${
+            className={`w-full sm:w-auto sm:min-w-[260px] inline-flex items-center justify-center gap-2.5 rounded-xl px-8 py-4 text-base font-semibold transition active:scale-[0.99] min-h-[54px] disabled:opacity-50 ${
               activeRecord
                 ? 'bg-[#DE350B] dark:bg-[#F87168] text-white dark:text-[#1D2125] hover:opacity-95'
                 : 'bg-[#0052CC] dark:bg-[#579DFF] text-white dark:text-[#1D2125] hover:opacity-95'
@@ -241,233 +250,212 @@ export const CollaboratorView: React.FC<CollaboratorViewProps> = ({
             <Fingerprint className="h-5 w-5" />
             {activeRecord ? 'Finalizar Jornada' : 'Iniciar Jornada'}
           </button>
+        </div>
 
-          <div className="w-full sm:w-auto grid grid-cols-2 sm:flex items-center gap-2">
+        {/* Discreet Secondary Actions (below CTA, no visual competition) */}
+        <div className="mt-6 pt-5 border-t border-[#E4E6EB]/80 dark:border-[#38414A]/80 flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
+          <button
+            type="button"
+            disabled={!member}
+            onClick={onOpenJustification}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#0052CC] dark:hover:text-[#579DFF] transition py-1 disabled:opacity-50"
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Justificar ajuste
+          </button>
+
+          {onOpenLeaveRequest && (
             <button
               type="button"
               disabled={!member}
-              onClick={onOpenJustification}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#1D2125] px-3.5 sm:px-4 py-3 text-xs sm:text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition min-h-[48px] sm:min-h-[52px] disabled:opacity-50"
+              onClick={onOpenLeaveRequest}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#0052CC] dark:hover:text-[#579DFF] transition py-1 disabled:opacity-50"
             >
-              <Sparkles className="h-4 w-4 text-[#0052CC] dark:text-[#579DFF] shrink-0" />
-              <span className="truncate">Justificar IA</span>
-            </button>
-
-            {onOpenLeaveRequest && (
-              <button
-                type="button"
-                disabled={!member}
-                onClick={onOpenLeaveRequest}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-[#DFE1E6] dark:border-[#38414A] bg-[#FFFFFF] dark:bg-[#1D2125] px-3.5 sm:px-4 py-3 text-xs sm:text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF] hover:bg-[#F4F5F7] dark:hover:bg-[#2C333A] transition min-h-[48px] sm:min-h-[52px] disabled:opacity-50"
-              >
-                <CalendarDays className="h-4 w-4 text-[#00875A] dark:text-[#4BCE97] shrink-0" />
-                <span className="truncate">Vacaciones</span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div className="mt-4 sm:mt-5 text-xs text-[#5E6C84] dark:text-[#8C9BAB] flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
-          <span className="inline-flex items-center gap-1.5">
-            <CheckCircle2 className="h-3.5 w-3.5 text-[#00875A] dark:text-[#4BCE97] shrink-0" />
-            {trustedDevice ? (
-              <span>
-                Dispositivo confiable:{' '}
-                <strong className="font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-                  {trustedDevice.deviceLabel}
-                </strong>{' '}
-                · Sin GPS
-              </span>
-            ) : (
-              <span>Passkey móvil (Face ID / Huella) con respaldo OTP · Sin GPS</span>
-            )}
-          </span>
-          {trustedDevice && onUnlinkTrustedDevice && (
-            <button
-              type="button"
-              onClick={onUnlinkTrustedDevice}
-              className="text-xs font-medium text-[#0052CC] dark:text-[#579DFF] hover:underline px-1.5 py-1 min-h-[36px]"
-            >
-              Desvincular
+              <CalendarDays className="h-3.5 w-3.5" />
+              Pedir vacaciones
             </button>
           )}
         </div>
       </section>
 
-      {/* Recent attendance history: compact stacked cards on mobile (last 5), full table on desktop */}
-      <section className="rounded-2xl sm:rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
-        <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 sm:py-4 border-b border-[#DFE1E6] dark:border-[#38414A]">
-          <div>
-            <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-              <span className="md:hidden">Últimos marcados</span>
-              <span className="hidden md:inline">Historial reciente</span>
-            </h2>
-            <p className="hidden md:block text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
-              Tus últimos marcados con método de validación y estado de auditoría.
-            </p>
+      {/* Secondary Calm Tabbed Card: Mi historial | Mis solicitudes */}
+      <section className="rounded-2xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#E4E6EB] dark:border-[#38414A] overflow-hidden">
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-6 border-b border-[#E4E6EB] dark:border-[#38414A]">
+          <div className="flex items-center gap-5" role="tablist" aria-label="Actividad personal">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'historial'}
+              onClick={() => setActiveTab('historial')}
+              className={`relative py-3.5 text-xs sm:text-sm font-medium transition ${
+                activeTab === 'historial'
+                  ? 'text-[#172B4D] dark:text-[#E2E8F0]'
+                  : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#E2E8F0]'
+              }`}
+            >
+              Mi historial
+              <span className="ml-1.5 font-mono text-[11px] tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
+                {ownAttendance.length}
+              </span>
+              {activeTab === 'historial' && (
+                <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0052CC] dark:bg-[#579DFF]" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'solicitudes'}
+              onClick={() => setActiveTab('solicitudes')}
+              className={`relative py-3.5 text-xs sm:text-sm font-medium transition ${
+                activeTab === 'solicitudes'
+                  ? 'text-[#172B4D] dark:text-[#E2E8F0]'
+                  : 'text-[#5E6C84] dark:text-[#8C9BAB] hover:text-[#172B4D] dark:hover:text-[#E2E8F0]'
+              }`}
+            >
+              Mis solicitudes
+              <span className="ml-1.5 font-mono text-[11px] tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
+                {ownLeaves.length}
+              </span>
+              {activeTab === 'solicitudes' && (
+                <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0052CC] dark:bg-[#579DFF]" />
+              )}
+            </button>
           </div>
-          <span className="text-xs font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
-            {ownAttendance.length} {ownAttendance.length === 1 ? 'registro' : 'registros'}
-          </span>
         </div>
 
-        {loading ? (
-          <div className="p-4 sm:p-6 space-y-3">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="h-12 rounded-lg bg-[#F4F5F7] dark:bg-[#1D2125] animate-pulse" />
-            ))}
-          </div>
-        ) : ownAttendance.length === 0 ? (
-          <div className="px-5 py-8 sm:py-10 text-center">
-            <Clock className="mx-auto h-6 w-6 text-[#5E6C84] dark:text-[#8C9BAB]" />
-            <p className="mt-2 text-sm font-medium text-[#172B4D] dark:text-[#B6C2CF]">
-              Aún no hay marcados registrados
-            </p>
-            <p className="mt-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
-              Pulsa “Iniciar Jornada” arriba para registrar tu primera entrada.
-            </p>
-          </div>
-        ) : (
-          <>
-            {/* Mobile Compact Card List (last 5 days, zero horizontal scroll) */}
-            <div className="md:hidden divide-y divide-[#DFE1E6] dark:divide-[#38414A]">
-              {mobileRecords.map((row) => {
+        {activeTab === 'historial' ? (
+          loading ? (
+            <div className="p-5 space-y-3">
+              {[1, 2, 3].map((i) => (
+                <div
+                  key={i}
+                  className="h-11 rounded-xl bg-[#F7F8FA] dark:bg-[#1D2125] animate-pulse"
+                />
+              ))}
+            </div>
+          ) : ownAttendance.length === 0 ? (
+            <div className="px-6 py-10 text-center">
+              <Clock className="mx-auto h-5 w-5 text-[#5E6C84] dark:text-[#8C9BAB]" />
+              <p className="mt-2 text-sm font-medium text-[#172B4D] dark:text-[#E2E8F0]">
+                Aún no tienes marcados registrados
+              </p>
+              <p className="mt-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+                Cuando inicies tu jornada aparecerá aquí tu historial.
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-[#E4E6EB] dark:divide-[#38414A]">
+              {visibleRecords.map((row) => {
                 const status = auditStatusLabel(row.auditStatus);
                 return (
-                  <div key={row.id} className="px-4 py-3.5 space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-xs font-semibold tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
+                  <div
+                    key={row.id}
+                    className="px-4 sm:px-6 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 sm:gap-4 hover:bg-[#F7F8FA]/70 dark:hover:bg-[#2C333A]/40 transition-colors"
+                  >
+                    <div className="flex items-baseline gap-3 min-w-0">
+                      <span className="font-mono text-xs font-medium tabular-nums text-[#5E6C84] dark:text-[#8C9BAB] shrink-0">
                         {row.dateLabel}
                       </span>
-                      <span className={`text-xs font-medium ${status.colorClass}`}>
+                      <span className="font-mono text-sm font-medium tabular-nums text-[#172B4D] dark:text-[#E2E8F0] whitespace-nowrap">
+                        {row.checkInDisplay} → {row.checkOutDisplay || 'En curso'}
+                      </span>
+                      {typeof row.roundedHours === 'number' && (
+                        <span className="font-mono text-xs tabular-nums text-[#0052CC] dark:text-[#579DFF] shrink-0">
+                          {formatHoursEs(row.roundedHours)} h
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between sm:justify-end gap-4 text-xs">
+                      <span className="text-[#5E6C84] dark:text-[#8C9BAB] truncate">
+                        {row.siteLabel} · {humanValidationMethod(row.validationMethod)}
+                      </span>
+                      <span className={`font-medium shrink-0 ${status.colorClass}`}>
                         {status.label}
                       </span>
                     </div>
-                    <p className="font-mono text-sm font-medium tabular-nums text-[#172B4D] dark:text-[#B6C2CF]">
-                      {row.checkInDisplay} → {row.checkOutDisplay || 'En curso'}
-                      {typeof row.roundedHours === 'number' && (
-                        <span className="ml-2 text-xs text-[#0052CC] dark:text-[#579DFF]">
-                          · {formatHoursEs(row.roundedHours)} h
-                        </span>
-                      )}
-                    </p>
-                    <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] truncate">
-                      {row.siteLabel} · {shortValidationMethod(row.validationMethod)}
-                    </p>
                   </div>
                 );
               })}
 
-              {ownAttendance.length > MOBILE_INITIAL_RECORDS && (
+              {ownAttendance.length > INITIAL_VISIBLE_RECORDS && (
                 <button
                   type="button"
-                  onClick={() => setShowAllMobileHistory((prev) => !prev)}
-                  className="w-full py-3 px-4 text-xs font-medium text-[#0052CC] dark:text-[#579DFF] flex items-center justify-center gap-1 min-h-[44px] hover:bg-[#F4F5F7]/60 dark:hover:bg-[#2C333A]/50 transition"
+                  onClick={() => setShowAllHistory((prev) => !prev)}
+                  className="w-full py-3 px-4 text-xs font-medium text-[#0052CC] dark:text-[#579DFF] flex items-center justify-center gap-1 min-h-[44px] hover:bg-[#F7F8FA] dark:hover:bg-[#2C333A]/40 transition"
                 >
                   <ChevronDown
-                    className={`h-3.5 w-3.5 transition-transform ${showAllMobileHistory ? 'rotate-180' : ''}`}
+                    className={`h-3.5 w-3.5 transition-transform ${showAllHistory ? 'rotate-180' : ''}`}
                   />
-                  {showAllMobileHistory
-                    ? 'Ver solo últimos 5'
-                    : `Ver ${Math.min(ownAttendance.length, 12) - MOBILE_INITIAL_RECORDS} registros más`}
+                  {showAllHistory
+                    ? 'Ver menos'
+                    : `Ver ${Math.min(ownAttendance.length, 12) - INITIAL_VISIBLE_RECORDS} registros más`}
                 </button>
               )}
             </div>
-
-            {/* Desktop Full Table */}
-            <div className="hidden md:block overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-[#DFE1E6] dark:border-[#38414A] bg-[#F4F5F7]/60 dark:bg-[#1D2125]/60 text-xs font-medium text-[#5E6C84] dark:text-[#8C9BAB]">
-                    <th className="py-2.5 px-5 whitespace-nowrap">Fecha</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Entrada / Salida</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Reporte</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Modalidad</th>
-                    <th className="py-2.5 px-4 whitespace-nowrap">Validación</th>
-                    <th className="py-2.5 px-5 whitespace-nowrap text-right">Estado</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#DFE1E6] dark:divide-[#38414A] text-sm">
-                  {ownAttendance.slice(0, 12).map((row) => {
-                    const status = auditStatusLabel(row.auditStatus);
-                    return (
-                      <tr
-                        key={row.id}
-                        className="hover:bg-[#F4F5F7]/50 dark:hover:bg-[#2C333A]/50 transition-colors"
-                      >
-                        <td className="py-3 px-5 font-mono text-xs tabular-nums text-[#172B4D] dark:text-[#B6C2CF] whitespace-nowrap">
-                          {row.dateLabel}
-                        </td>
-                        <td className="py-3 px-4 font-mono text-xs tabular-nums text-[#172B4D] dark:text-[#B6C2CF] whitespace-nowrap">
-                          {row.checkInDisplay} → {row.checkOutDisplay || 'En curso'}
-                        </td>
-                        <td className="py-3 px-4 font-mono text-xs tabular-nums text-[#0052CC] dark:text-[#579DFF] whitespace-nowrap">
-                          {typeof row.roundedHours === 'number'
-                            ? `${formatHoursEs(row.roundedHours)} h`
-                            : '—'}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-[#5E6C84] dark:text-[#8C9BAB] whitespace-nowrap">
-                          {row.siteLabel}
-                        </td>
-                        <td className="py-3 px-4 font-mono text-xs text-[#5E6C84] dark:text-[#8C9BAB] whitespace-nowrap">
-                          {row.validationMethod}
-                        </td>
-                        <td className="py-3 px-5 text-xs font-medium text-right whitespace-nowrap">
-                          <span className={status.colorClass}>{status.label}</span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </section>
-
-      {/* Personal Vacation & Leave Requests Status */}
-      {ownLeaves.length > 0 && (
-        <section className="rounded-2xl sm:rounded-xl bg-[#FFFFFF] dark:bg-[#22272B] border border-[#DFE1E6] dark:border-[#38414A] overflow-hidden">
-          <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 border-b border-[#DFE1E6] dark:border-[#38414A]">
-            <div>
-              <h2 className="text-sm font-semibold text-[#172B4D] dark:text-[#B6C2CF]">
-                Mis solicitudes de vacaciones y permisos
-              </h2>
-              <p className="text-xs text-[#5E6C84] dark:text-[#8C9BAB] mt-0.5">
-                Al aprobarse por tu Chapter Lead, se reflejan automáticamente en tu reporte mensual.
-              </p>
-            </div>
-            <span className="text-xs font-mono tabular-nums text-[#5E6C84] dark:text-[#8C9BAB]">
-              {ownLeaves.length}
-            </span>
+          )
+        ) : ownLeaves.length === 0 ? (
+          <div className="px-6 py-10 text-center">
+            <CalendarDays className="mx-auto h-5 w-5 text-[#5E6C84] dark:text-[#8C9BAB]" />
+            <p className="mt-2 text-sm font-medium text-[#172B4D] dark:text-[#E2E8F0]">
+              Sin solicitudes registradas
+            </p>
+            <p className="mt-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB]">
+              Tus solicitudes de vacaciones o permisos aparecerán aquí con su estado.
+            </p>
           </div>
-          <div className="divide-y divide-[#DFE1E6] dark:divide-[#38414A]">
-            {ownLeaves.slice(0, 5).map((leave) => {
+        ) : (
+          <div className="divide-y divide-[#E4E6EB] dark:divide-[#38414A]">
+            {ownLeaves.slice(0, 8).map((leave) => {
               const meta = leaveStatusMeta(leave.status);
               return (
                 <div
                   key={leave.id}
-                  className="px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  className="px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
-                  <div className="min-w-0">
-                    <p className="font-medium text-[#172B4D] dark:text-[#B6C2CF]">
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="font-medium text-[#172B4D] dark:text-[#E2E8F0]">
                       {leave.type} ·{' '}
                       <span className="font-mono tabular-nums">
-                        {formatIsoToDisplayDate(leave.startDate)} → {formatIsoToDisplayDate(leave.endDate)}
+                        {formatIsoToDisplayDate(leave.startDate)} →{' '}
+                        {formatIsoToDisplayDate(leave.endDate)}
                       </span>{' '}
-                      ({leave.businessDaysCount} {leave.businessDaysCount === 1 ? 'día hábil' : 'días hábiles'})
+                      <span className="text-[#5E6C84] dark:text-[#8C9BAB] font-normal">
+                        ({leave.businessDaysCount}{' '}
+                        {leave.businessDaysCount === 1 ? 'día hábil' : 'días hábiles'})
+                      </span>
                     </p>
                     <p className="text-[#5E6C84] dark:text-[#8C9BAB] truncate">
                       {leave.reason}
-                      {leave.reviewNote ? ` · Nota: ${leave.reviewNote}` : ''}
+                      {leave.reviewNote ? ` · ${leave.reviewNote}` : ''}
                     </p>
                   </div>
-                  <span className={`font-semibold shrink-0 ${meta.colorClass}`}>{meta.label}</span>
+                  <span className={`font-medium shrink-0 ${meta.colorClass}`}>{meta.label}</span>
                 </div>
               );
             })}
           </div>
-        </section>
+        )}
+      </section>
+
+      {/* Discreet Device Trust Footer */}
+      {trustedDevice && (
+        <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs text-[#5E6C84] dark:text-[#8C9BAB] pb-2">
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldCheck className="h-3.5 w-3.5 text-[#00875A] dark:text-[#4BCE97]" />
+            Dispositivo confiable: {trustedDevice.deviceLabel}
+          </span>
+          {onUnlinkTrustedDevice && (
+            <button
+              type="button"
+              onClick={onUnlinkTrustedDevice}
+              className="text-[#0052CC] dark:text-[#579DFF] hover:underline"
+            >
+              Desvincular
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

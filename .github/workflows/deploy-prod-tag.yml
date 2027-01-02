@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: deploy-production
@@ -20,16 +21,21 @@ concurrency:
 
 jobs:
   validate:
-    name: Validate Production Release Tag
+    name: Validate Production Tag & Analyze Impact
     runs-on: ubuntu-latest
     outputs:
       target_sha: ${{ steps.resolve.outputs.target_sha }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
+      firebase_rules_changed: ${{ steps.impact.outputs.firebase_rules_changed }}
+      ard_ids: ${{ steps.impact.outputs.ard_ids }}
+      issue_number: ${{ steps.issue.outputs.issue_number }}
+      issue_url: ${{ steps.issue.outputs.issue_url }}
     steps:
-      - name: Checkout immutable tag
+      - name: Checkout immutable tag (full history for diff)
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
 
       - name: Resolve tag metadata
         id: resolve
@@ -59,6 +65,12 @@ jobs:
       - name: TypeScript typecheck
         run: npm run lint
 
+      - name: Lint Firestore security rules (ISO/IEC 27001 gate)
+        run: npx eslint firestore.rules
+
+      - name: Run Multi-ISO verification suite (ISO 25010 / 27001 / 9001 / 27701)
+        run: npm run verify:iso
+
       - name: Build Production bundle (zero mocks)
         env:
           VITE_APP_ENV: production
@@ -66,14 +78,117 @@ jobs:
           VITE_ENABLE_MOCKS: "false"
         run: npm run build
 
+      - name: Analyze QA -> Production diff (Providers, ARD IDs, ISO)
+        id: impact
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+        run: |
+          node scripts/analyze-release-impact.mjs \
+            --to "${TARGET_SHA}" \
+            --version "${RELEASE_TAG}" \
+            --env production \
+            --out release-issue.md \
+            --json release-impact.json
+
+          cat release-issue.md >> "$GITHUB_STEP_SUMMARY"
+
+          RULES_CHANGED=$(node -p "Boolean(require('./release-impact.json').firebaseRulesChanged)")
+          ARD_IDS=$(node -p "(require('./release-impact.json').ardIds || []).join(', ')")
+          echo "firebase_rules_changed=${RULES_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "ard_ids=${ARD_IDS}" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update traceable GitHub Release Issue
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+        run: |
+          ISSUE_TITLE="[PROD] Pase a Producción ${RELEASE_TAG}"
+          gh label create "release-prod" --color "0052CC" --description "Pase trazable QA -> Producción" --force || true
+          gh label create "governance" --color "00875A" --description "Gobierno ARD / ISO / TOGAF" --force || true
+
+          EXISTING_NUM=$(gh issue list --state all --search "\"${ISSUE_TITLE}\" in:title" --json number,title --jq ".[] | select(.title == \"${ISSUE_TITLE}\") | .number" | head -n 1 || true)
+
+          if [ -n "$EXISTING_NUM" ]; then
+            gh issue edit "$EXISTING_NUM" --body-file release-issue.md
+            ISSUE_URL=$(gh issue view "$EXISTING_NUM" --json url --jq ".url")
+            echo "Updated existing Release Issue #${EXISTING_NUM}: ${ISSUE_URL}"
+            echo "issue_number=${EXISTING_NUM}" >> "$GITHUB_OUTPUT"
+            echo "issue_url=${ISSUE_URL}" >> "$GITHUB_OUTPUT"
+          else
+            ISSUE_URL=$(gh issue create \
+              --title "${ISSUE_TITLE}" \
+              --body-file release-issue.md \
+              --label "release-prod,governance")
+            ISSUE_NUM=$(echo "$ISSUE_URL" | awk -F'/' '{print $NF}')
+            echo "Created Release Issue #${ISSUE_NUM}: ${ISSUE_URL}"
+            echo "issue_number=${ISSUE_NUM}" >> "$GITHUB_OUTPUT"
+            echo "issue_url=${ISSUE_URL}" >> "$GITHUB_OUTPUT"
+          fi
+
   deploy-production:
-    name: Release Immutable Tag to Render Production
+    name: Deploy Firebase Prod Rules & Render Production
     needs: validate
     runs-on: ubuntu-latest
     environment:
       name: production
       url: ${{ vars.PROD_BASE_URL || 'https://pulsecheck.pe' }}
     steps:
+      - name: Checkout immutable tag SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.target_sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Deploy Firestore Rules to Firebase Production
+        id: firebase_deploy
+        env:
+          FIREBASE_PROJECT_ID_PROD: ${{ secrets.FIREBASE_PROJECT_ID_PROD }}
+          FIREBASE_SERVICE_ACCOUNT_PROD: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_PROD }}
+          FIREBASE_DATABASE_ID_PROD: ${{ secrets.FIREBASE_DATABASE_ID_PROD }}
+          RULES_CHANGED: ${{ needs.validate.outputs.firebase_rules_changed }}
+        run: |
+          if [ -n "$FIREBASE_SERVICE_ACCOUNT_PROD" ] && [ -n "$FIREBASE_PROJECT_ID_PROD" ]; then
+            SA_FILE="${RUNNER_TEMP}/firebase-sa-prod.json"
+            printf '%s' "$FIREBASE_SERVICE_ACCOUNT_PROD" > "$SA_FILE"
+            chmod 600 "$SA_FILE"
+            export GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE"
+
+            if [ -n "$FIREBASE_DATABASE_ID_PROD" ]; then
+              node -e '
+                const fs = require("fs");
+                const cfg = { firestore: { database: process.env.FIREBASE_DATABASE_ID_PROD, rules: "firestore.rules" } };
+                fs.writeFileSync("firebase.json", JSON.stringify(cfg, null, 2));
+              '
+              echo "Deploying firestore.rules to Firebase Prod project=${FIREBASE_PROJECT_ID_PROD} database=${FIREBASE_DATABASE_ID_PROD}..."
+            else
+              echo "Deploying firestore.rules to Firebase Prod project=${FIREBASE_PROJECT_ID_PROD} (default database)..."
+            fi
+
+            npx --yes firebase-tools deploy \
+              --only firestore:rules \
+              --project "$FIREBASE_PROJECT_ID_PROD" \
+              --non-interactive
+
+            rm -f "$SA_FILE"
+            echo "status=deployed" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::FIREBASE_SERVICE_ACCOUNT_PROD o FIREBASE_PROJECT_ID_PROD no configurados en GitHub Secrets (environment: production). Despliegue automático de reglas omitido."
+            if [ "$RULES_CHANGED" = "true" ]; then
+              echo "::warning::firestore.rules cambió en este release — despliega las reglas manualmente o configura los secretos de Firebase Producción."
+            fi
+            echo "status=skipped_unconfigured" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cleanup temporary Firebase credentials
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/firebase-sa-prod.json"
+
       - name: Trigger Render Production Deploy for exact Tag SHA
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
@@ -105,3 +220,29 @@ jobs:
           echo "Waiting for Render Production rollout..."
           sleep 25
           curl --fail -sS "${PROD_BASE_URL%/}/api/health"
+
+      - name: Record deployment evidence on GitHub Release Issue
+        if: needs.validate.outputs.issue_number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ needs.validate.outputs.issue_number }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          TARGET_SHA: ${{ needs.validate.outputs.target_sha }}
+          ARD_IDS: ${{ needs.validate.outputs.ard_ids }}
+          FB_STATUS: ${{ steps.firebase_deploy.outputs.status }}
+        run: |
+          FB_MSG="Desplegadas automáticamente en Firebase Producción"
+          if [ "$FB_STATUS" != "deployed" ]; then
+            FB_MSG="Omitido (configurar FIREBASE_PROJECT_ID_PROD y FIREBASE_SERVICE_ACCOUNT_PROD en Environment production)"
+          fi
+
+          gh issue comment "$ISSUE_NUMBER" --body "$(cat <<EOF
+          ### Despliegue a Producción ejecutado — \`${RELEASE_TAG}\`
+
+          - **Commit SHA:** \`${TARGET_SHA}\`
+          - **IDs ARD trazados:** \`${ARD_IDS}\`
+          - **Firebase Prod (`firestore.rules`):** ${FB_MSG}
+          - **Render Producción:** Despliegue disparado para el SHA exacto
+          - **Ejecución CI/CD:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          )"
